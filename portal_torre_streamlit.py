@@ -908,30 +908,28 @@ def _exibir_barras_localidade(titulo, dados, referencia, contexto, nomes_cd, err
     st.altair_chart(grafico, use_container_width=True, theme=None)
 
 
-def _exibir_sla_d2_por_cd(cd, empresa):
+def _exibir_sla_d2_por_cd(dados, referencia, contexto, nomes_cd, erro):
     st.markdown('<div class="cio-panel-title">NÍVEL DE SERVIÇO DOS OPLs • SLA D+2 POR CD ORIGEM</div>', unsafe_allow_html=True)
-    st.caption("Referência fixa do print, sem atualização automática ou recálculo por empresa.")
-    if empresa != "Consolidado":
-        st.info("O print não identifica a empresa. Selecione Consolidado para ver a referência.")
+    competencia = referencia.strftime("%m/%Y") if referencia is not None else "indisponível"
+    st.caption(f"Competência: {competencia} • {contexto}")
+    if dados is None or dados.empty:
+        st.info(erro or "Sem registros com lead time válido por CD de origem neste recorte.")
         return
-    valores = [("Salvador",98.1),("Rio de Janeiro",96.3),("Manaus",92.9),("Palhoça",91.3),
-               ("Campinas",83.7),("Contagem",77.9),("Brasília",69.4),("Jaboatão",69.3),("Barueri",68.5)]
-    dados = pd.DataFrame(valores, columns=["CD Origem", "SLA"])
-    if cd != "Consolidado":
-        dados = dados[dados["CD Origem"].map(_chave_eas).eq(_chave_eas(cd))].copy()
-    if dados.empty:
-        st.info("Sem CD correspondente na referência do print.")
-        return
+    dados = dados.copy()
+    dados["CD Origem"] = [nomes_cd.get(chave, nome) for chave, nome in zip(dados["cd"], dados["nome_cd"])]
     dados["Percentual"] = dados["SLA"].map(lambda v: f"{v:.1f}%".replace(".", ","))
     base = alt.Chart(dados).encode(
         x=alt.X("SLA:Q", scale=alt.Scale(domain=[0,100], nice=False), axis=alt.Axis(title=None, values=[0,25,50,75,100], labelExpr="datum.label + '%'", labelColor="#e5dce0", gridColor="#362329")),
         y=alt.Y("CD Origem:N", sort=alt.SortField(field="SLA", order="descending"), axis=alt.Axis(title=None, labelColor="#f2f4f7", labelLimit=150)),
-        tooltip=["CD Origem:N", alt.Tooltip("Percentual:N", title="SLA D+2")],
+        tooltip=["CD Origem:N", alt.Tooltip("Percentual:N", title="SLA D+2"),
+                 alt.Tooltip("Registros:Q", title="Registros com lead time válido")],
     )
     barras = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.Color("SLA:Q", title="SLA D+2 (%)", scale=alt.Scale(domain=[0,100], scheme="redyellowgreen"), legend=alt.Legend(labelColor="#e5dce0", titleColor="#e5dce0")))
-    rotulos = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#fff").transform_filter("datum.SLA >= 86").encode(text="Percentual:N")
-    rotulos_claros = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#191217").transform_filter("datum.SLA < 86").encode(text="Percentual:N")
-    grafico = (barras + rotulos + rotulos_claros).properties(height=max(90, 29*len(dados))).configure_view(stroke=None).configure(background="#100c0f")
+    rotulos = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#fff").transform_filter("datum.SLA >= 86 || (datum.SLA >= 18 && datum.SLA <= 25)").encode(text="Percentual:N")
+    rotulos_claros = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#191217").transform_filter("datum.SLA > 25 && datum.SLA < 86").encode(text="Percentual:N")
+    rotulos_fora = base.mark_text(align="left", dx=5, fontWeight="bold", color="#fff").transform_filter(
+        "datum.SLA < 18").encode(text="Percentual:N")
+    grafico = (barras + rotulos + rotulos_claros + rotulos_fora).properties(height=max(90, 29*len(dados))).configure_view(stroke=None).configure(background="#100c0f")
     st.altair_chart(grafico, use_container_width=True)
 
 
@@ -1159,8 +1157,15 @@ def _cio_resumo_opl(base, cd, empresa):
         return referencia, {}
     d2, d4 = lead.le(2).mean() * 100, lead.le(4).mean() * 100
     volume = recorte.loc[validos, pedido].astype(str).nunique() if pedido else len(lead)
+    # O gráfico usa os mesmos registros válidos e filtros dos cards, sem reler a fonte.
+    nomes = recorte.loc[validos, origem].astype("string").fillna("").str.strip()
+    por_cd = pd.DataFrame({"cd": nomes.map(_chave_eas), "nome_cd": nomes, "ate_d2": lead.le(2)})
+    por_cd = por_cd[~por_cd["cd"].isin({"", "nan", "none", "undefined", "na", "n a", "nao informado"})]
+    por_cd = por_cd.groupby("cd", as_index=False).agg(
+        nome_cd=("nome_cd", "first"), SLA=("ate_d2", "mean"), Registros=("ate_d2", "size"))
+    por_cd["SLA"] *= 100
     return referencia, dict(pedidos=volume, d2=d2, d4=d4, gap=d4-d2,
-                            impacto=lead.between(3, 4).sum(), lead=lead.mean())
+                            impacto=lead.between(3, 4).sum(), lead=lead.mean(), por_cd=por_cd)
 
 
 def _cio_preparar_farol(base):
@@ -1451,7 +1456,7 @@ def exibir_visao_geral():
                                   referencia_cv, contexto, nomes_cd_sf, erro_cv, canal_vermelho=True)
     p1, p2 = st.columns(2, gap="medium")
     with p1:
-        _exibir_sla_d2_por_cd(cd_selecionado, empresa_selecionada)
+        _exibir_sla_d2_por_cd(opl.get("por_cd"), mes_opl, contexto, nomes_cd_sf, erro_opl)
     with p2:
         st.markdown('<div class="cio-panel-title">OCUPAÇÃO DOS CDs</div><div class="cio-panel-sub">Faixa recomendada: 75% a 90%</div>', unsafe_allow_html=True)
         if pd.notna(referencia_ocup):
