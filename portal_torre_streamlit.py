@@ -812,6 +812,12 @@ def _carregar_canal_vermelho(repositorio, branch, arquivo, marcador):
     if not url:
         raise ValueError("Arquivo de Canal Vermelho sem URL de download")
     resposta = requests.get(url, timeout=(5, 30))
+    if resposta.status_code in (401, 403, 404) and marcador == "configurado":
+        # Usa o caminho resolvido pelos metadados (raiz ou pasta data).
+        caminho = quote(meta["Arquivo"], safe="/")
+        api_url = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
+        headers = {**_github_headers(), "Accept": "application/vnd.github.raw+json"}
+        resposta = requests.get(api_url, headers=headers, timeout=(5, 30))
     resposta.raise_for_status()
     return _preparar_canal_vermelho(pd.read_parquet(io.BytesIO(resposta.content), engine="pyarrow"))
 
@@ -829,31 +835,77 @@ def _resumir_canal_vermelho(base, referencia, cd, empresa):
     return resumo.reindex(janela, fill_value=0)
 
 
-def _exibir_cards_canal_vermelho(resumo, referencia, contexto, erro):
-    titulo = '<div class="sla-summary-head"><span>⚡ CANAL VERMELHO</span>'
-    competencia = referencia.strftime('%m/%Y') if referencia is not None else ''
-    cabecalho = f'{titulo}<small>{html.escape(" • ".join(filter(None, (competencia, contexto))))}</small></div>'
-    if erro or resumo.empty or not resumo.iloc[-1]["total"]:
-        st.markdown(f'<div class="sla-summary">{cabecalho}</div>', unsafe_allow_html=True)
-        st.info(erro or "Sem pedidos no mês de referência para os filtros selecionados.")
+def _recorte_por_localidade(base, cd, empresa):
+    recorte = base[~base["cd"].isin({"", "nao informado", "undefined", "nan", "none", "na", "n a"})]
+    for campo, selecao in (("cd", cd), ("empresa", empresa)):
+        if selecao != "Consolidado":
+            recorte = recorte[recorte[campo].eq(_chave_eas(selecao))]
+    return recorte
+
+
+def _sla_d1_por_localidade(base, mes, cd, empresa):
+    recorte = _recorte_por_localidade(base[base["dia"].dt.to_period("M").eq(mes)], cd, empresa)
+    # Usa o mesmo denominador do card SLA Ate D+1 da Visao Geral.
+    dados = recorte.groupby("cd", as_index=False).agg(total=("total", "sum"), d0=("d0", "sum"), d1=("d1", "sum"))
+    dados["quantidade"] = dados["d0"] + dados["d1"]
+    return dados[["cd", "total", "quantidade"]]
+
+
+def _canal_vermelho_por_localidade(base, mes, cd, empresa):
+    recorte = _recorte_por_localidade(base[base["mes"].eq(mes)], cd, empresa)
+    # O mesmo pedido pode ter varias linhas, mas conta uma vez em cada CD.
+    pedidos = recorte.groupby(["cd", "pedido"], as_index=False, sort=False)["vermelho"].max()
+    return pedidos.groupby("cd", as_index=False).agg(total=("pedido", "size"), quantidade=("vermelho", "sum"))
+
+
+def _exibir_barras_localidade(titulo, dados, referencia, contexto, nomes_cd, erro, canal_vermelho=False):
+    metrica = "Canal Vermelho" if canal_vermelho else "SLA D+1"
+    legenda = f"{metrica} (%)"
+    descricao = "Pedidos com Canal Vermelho / pedidos únicos" if canal_vermelho else "Separados e faturados até D+1 (D+0 + D+1)"
+    competencia = referencia.strftime("%m/%Y") if referencia is not None else ""
+    subtitulo = " • ".join(filter(None, (descricao, competencia, contexto)))
+    st.markdown(f'<div class="cio-panel-title">{html.escape(titulo)}</div>'
+                f'<div class="cio-panel-sub">{html.escape(subtitulo)}</div>', unsafe_allow_html=True)
+    if erro or dados.empty:
+        st.markdown(f'<div class="cio-highlight">{html.escape(erro or "Sem pedidos por localidade para os filtros selecionados.")}</div>', unsafe_allow_html=True)
         return
-    linha = resumo.iloc[-1]
-    total, com, dias = (int(linha[c]) for c in ("total", "com", "dias_cv"))
-    sem = total - com
-    media = _br_fatura(com / dias, 0) if dias else ("0" if com == 0 else "—")
-    itens = (
-        ("CANAL VERMELHO (%)", _percentual_sf(100 * com / total), f"{_br_fatura(com, 0)} pedidos no mês", "#ef3340"),
-        ("SEM CANAL VERMELHO (%)", _percentual_sf(100 * sem / total), f"{_br_fatura(sem, 0)} pedidos no mês", "#1dc267"),
-        ("MÉDIA DIÁRIA CANAL VERMELHO", media, f"{_br_fatura(com, 0)} pedidos / {dias} dias com Canal Vermelho" if dias else "Sem dias com Canal Vermelho identificados", "#f5a623"),
-        ("TOTAL DO MÊS DE CANAL VERMELHO", _br_fatura(com, 0), competencia, "#ef3340"),
+
+    dados = dados.copy()
+    dados["Localidade"] = dados["cd"].map(lambda v: nomes_cd.get(v, v.title()))
+    dados["Taxa"] = 100 * dados["quantidade"] / dados["total"]
+    dados["Percentual"] = dados["Taxa"].map(_percentual_sf)
+    ordem = dados.sort_values(["Taxa", "Localidade"], ascending=[False, True])["Localidade"].tolist()
+    # Aproxima o eixo de Canal Vermelho para que taxas baixas continuem legiveis.
+    maximo = float(dados["Taxa"].max())
+    limite = (next((v for v in (1, 2, 5, 10, 20, 40, 60, 80) if maximo <= 0.9 * v), 100)
+              if canal_vermelho else 100)
+    ticks = [limite * i / 4 for i in range(5)]
+    eixo = alt.Scale(domain=[0, limite], nice=False)
+    base = alt.Chart(dados).encode(
+        x=alt.X("Taxa:Q", scale=eixo, axis=alt.Axis(title=None, values=ticks,
+                labelExpr="replace(datum.label, '.', ',') + '%'", labelColor="#e5dce0", gridColor="#362329")),
+        y=alt.Y("Localidade:N", sort=ordem, axis=alt.Axis(title=None, labelColor="#f2f4f7", labelLimit=150)),
+        tooltip=["Localidade:N", alt.Tooltip("Percentual:N", title=metrica),
+                 alt.Tooltip("quantidade:Q", title="Pedidos com Canal Vermelho" if canal_vermelho else "Pedidos até D+1"),
+                 alt.Tooltip("total:Q", title="Pedidos avaliados")],
     )
-    cards = "".join(
-        f'<div class="sla-mini" style="--fatura-acento:{cor}"><span>{html.escape(nome)}</span>'
-        f'<strong>{html.escape(valor)}</strong><small>{html.escape(detalhe)}</small></div>'
-        for nome, valor, detalhe, cor in itens
+    escala = (alt.Scale(domain=[0, limite], range=["#8e1826", "#e72e45"]) if canal_vermelho
+              else alt.Scale(domain=[0, 100], scheme="redyellowgreen"))
+    barras = base.mark_bar(cornerRadiusEnd=4).encode(
+        color=alt.Color("Taxa:Q", title=legenda, scale=escala,
+                        legend=alt.Legend(labelColor="#e5dce0", titleColor="#e5dce0")),
     )
-    st.markdown(f'<div class="sla-summary cio-fatura-summary cio-cv-summary">{cabecalho}'
-                f'<div class="sla-summary-grid">{cards}</div></div>', unsafe_allow_html=True)
+    corte = 0.24 * limite
+    dentro = base.transform_filter(f"datum.Taxa >= {corte}").mark_text(
+        align="right", dx=-7, fontWeight="bold", color="#fff").encode(text="Percentual:N")
+    if not canal_vermelho:
+        dentro = dentro.encode(color=alt.condition("datum.Taxa >= 86 || datum.Taxa <= 25",
+                                                  alt.value("#fff"), alt.value("#191217")))
+    fora = base.transform_filter(f"datum.Taxa < {corte}").mark_text(
+        align="left", dx=5, fontWeight="bold", color="#f2f4f7").encode(text="Percentual:N")
+    grafico = (barras + dentro + fora).properties(height=max(90, 29 * len(dados))).configure_view(
+        stroke=None).configure(background="#100c0f")
+    st.altair_chart(grafico, use_container_width=True, theme=None)
 
 
 def _exibir_sla_d2_por_cd(cd, empresa):
@@ -1189,7 +1241,7 @@ def exibir_visao_geral():
     _exibir_cards_faturas(resumo_faturas, contexto, erro_faturas)
 
     erro_cv = ""
-    resumo_cv = pd.DataFrame()
+    resumo_cv = local_cv = pd.DataFrame()
     referencia_cv = None
     try:
         fonte_cv = FONTES_REMOTAS["Pedidos Canal Vermelho"]
@@ -1198,6 +1250,7 @@ def exibir_visao_geral():
             "configurado" if _github_token() else "publico",
         )
         resumo_cv = _resumir_canal_vermelho(base_cv, referencia_cv, cd_selecionado, empresa_selecionada)
+        local_cv = _canal_vermelho_por_localidade(base_cv, referencia_cv, cd_selecionado, empresa_selecionada)
     except Exception:
         erro_cv = "Base de Canal Vermelho indisponível. Consulte Fontes de dados."
     ocupacao, referencia_ocup, erro_ocup = pd.DataFrame(), None, ""
@@ -1205,7 +1258,14 @@ def exibir_visao_geral():
         ocupacao, referencia_ocup = _ler_ocupacao_cds(cd_selecionado, empresa_selecionada)
     except Exception:
         erro_ocup = "Base de ocupação indisponível. Consulte Fontes de dados."
-    _exibir_cards_canal_vermelho(resumo_cv, referencia_cv, contexto, erro_cv)
+    local_sf = _sla_d1_por_localidade(base_sf, mes_sf, cd_selecionado, empresa_selecionada) if not erro_sf else pd.DataFrame()
+    sf_col, cv_col = st.columns(2, gap="medium")
+    with sf_col:
+        _exibir_barras_localidade("SEPARAÇÃO E FATURAMENTO D+1 • POR LOCALIDADE", local_sf,
+                                  mes_sf, contexto, nomes_cd_sf, erro_sf)
+    with cv_col:
+        _exibir_barras_localidade("CANAL VERMELHO • POR LOCALIDADE", local_cv,
+                                  referencia_cv, contexto, nomes_cd_sf, erro_cv, canal_vermelho=True)
     p1, p2 = st.columns(2, gap="medium")
     with p1:
         _exibir_sla_d2_por_cd(cd_selecionado, empresa_selecionada)
