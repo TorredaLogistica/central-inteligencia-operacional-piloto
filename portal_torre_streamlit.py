@@ -520,7 +520,7 @@ def _card_valores_eas(cd, empresa):
     return valor, detalhe, comparativo, "#20c66b" if delta > 0 else "#ff757d" if delta < 0 else "#c9bdc0"
 
 
-def _calcular_resumo_faturas(df, cd, empresa):
+def _calcular_resumo_faturas(df, cd, empresa, competencia=None):
     # Mesmas agregações da visão executiva de App_Faturas.py.
     obrigatorias = {"MÊS/ANO", "Custo", "Unidade", "Empresa"}
     if not obrigatorias.issubset(df.columns):
@@ -534,7 +534,9 @@ def _calcular_resumo_faturas(df, cd, empresa):
         mascara &= df["Unidade"].map(_chave_eas).eq(_chave_eas(cd))
     if empresa != "Consolidado":
         mascara &= df["Empresa"].map(_chave_eas).eq(_chave_eas(empresa))
-    atual = df.loc[mascara & datas.eq(referencia)]
+    if competencia is not None:
+        referencia = competencia.to_timestamp()
+    atual = df.loc[mascara & (datas.dt.to_period("M").eq(competencia) if competencia is not None else datas.eq(referencia))]
     resumo = {"referencia": referencia}
     if atual.empty:
         return resumo
@@ -663,7 +665,7 @@ def _preparar_sf(df):
         raise ValueError('Sem Data NF válida')
     dia = data[validas].dt.normalize()
     mes = dia.max().to_period('M')
-    ultimos = dia.index[dia.dt.to_period('M').isin([mes, mes - 1])]
+    ultimos = dia.index[dia.dt.to_period('M').isin(pd.period_range(end=mes, periods=3, freq='M'))]
     df = df.loc[ultimos]
     dia = dia.loc[ultimos]
     grupos = pd.DataFrame({'dia': dia})
@@ -957,7 +959,7 @@ def _resumo_executivo_canal_vermelho(resumo, erro):
     return "Canal Vermelho", texto, detalhe, "bad" if delta > 0 else "good" if delta < 0 else ""
 
 
-def _resumo_ocupacao_cds(df, cd, empresa):
+def _resumo_ocupacao_cds(df, cd, empresa, competencia=None):
     df = df.rename(columns=lambda c: str(c).strip())
     data, unidade, companhia = "MÊS_ANO_REFERÊNCIA", "Unidade", "Empresa"
     ocup, cap = "Ocupação Total", "Capacidade Total"
@@ -967,6 +969,8 @@ def _resumo_ocupacao_cds(df, cd, empresa):
     referencia = datas.max()
     if pd.isna(referencia):
         raise ValueError("Competência de ocupação não identificada")
+    if competencia is not None:
+        referencia = competencia.to_timestamp()
     mascara = datas.dt.to_period("M").eq(referencia.to_period("M"))
     if cd != "Consolidado":
         mascara &= df[unidade].fillna("").map(_chave_eas).eq(_chave_eas(cd))
@@ -1110,7 +1114,7 @@ def _cio_coluna(base, *nomes, ultima=False):
     return encontradas[-1 if ultima else 0] if encontradas else None
 
 
-def _cio_resumo_opl(base, cd, empresa):
+def _cio_resumo_opl(base, cd, empresa, competencia=None):
     # Mesmas colunas, prioridade e denominadores do painel dos OPLs.
     base = base.dropna(how="all").copy()
     colunas, usadas = [], set()
@@ -1140,7 +1144,7 @@ def _cio_resumo_opl(base, cd, empresa):
     else:
         raise _CioSemDados("Lead time não identificado na base dos OPLs.")
     mes = pd.to_datetime(base[ref], errors="coerce").dt.to_period("M")
-    referencia = mes.max()
+    referencia = mes.max() if competencia is None else competencia
     if pd.isna(referencia):
         raise _CioSemDados("Sem competência válida na base dos OPLs.")
     recorte = base[mes.eq(referencia)]
@@ -1189,10 +1193,12 @@ def _cio_preparar_farol(base):
     return pd.concat(partes, ignore_index=True)
 
 
-def _cio_resumo_farol(base, cd, empresa):
+def _cio_resumo_farol(base, cd, empresa, competencia=None):
     reais = base.loc[base["serie"].eq("real")].groupby("mes")["valor"].sum()
     ativos = base["valor"].abs().groupby(base["mes"]).sum()
     referencia = reais[reais.gt(0)].index.max() if reais.gt(0).any() else ativos[ativos.gt(0)].index.max()
+    if competencia is not None:
+        referencia = competencia
     if pd.isna(referencia):
         raise _CioSemDados("Sem competência com movimento na guia Farol.")
     # Filtros padrão do Farol, aplicados na mesma ordem do aplicativo.
@@ -1207,6 +1213,14 @@ def _cio_resumo_farol(base, cd, empresa):
         if valores.eq("OUT").any():
             recorte = recorte[valores.eq("OUT")]
     totais = recorte[recorte["mes"].eq(referencia)].groupby("serie")["valor"].sum()
+    if competencia is not None:
+        real, opl = totais.get("real"), totais.get("opl")
+        # A preparacao do Farol transforma celulas vazias em zero.
+        real = real if real is not None and real > 0 else None
+        opl = opl if opl is not None and opl > 0 else None
+        desvio = real - opl if real is not None and opl is not None else None
+        return referencia, dict(real=real, opl=opl, desvio=desvio,
+                                acuracidade=max(0, 1 - abs(desvio) / opl) * 100 if desvio is not None else None)
     real, opl = totais.get("real", 0), totais.get("opl", 0)
     if real <= 0:
         return referencia, {}
@@ -1215,13 +1229,13 @@ def _cio_resumo_farol(base, cd, empresa):
                             acuracidade=max(0, 1 - abs(desvio) / abs(opl)) * 100 if opl else None)
 
 
-def _cio_resumo_reversa(base, cd, empresa):
+def _cio_resumo_reversa(base, cd, empresa, competencia=None):
     campos = {"DATA_BASE", "Tipo_recebimento", "SLA_RECEBIMENTO", "CD_CORRIGIDO", "EMPRESA"}
     base = base.rename(columns=lambda c: str(c).strip())
     if not campos.issubset(base.columns):
         raise _CioSemDados("Colunas obrigatórias não localizadas na guia Recebimento Manual.")
     mes = pd.to_datetime(base["DATA_BASE"], errors="coerce").dt.to_period("M")
-    referencia = mes.max()
+    referencia = mes.max() if competencia is None else competencia
     if pd.isna(referencia):
         raise _CioSemDados("Sem competência válida na base de recebimentos.")
     tipo = base["Tipo_recebimento"].map(_chave_eas)
@@ -1282,6 +1296,147 @@ def _cio_num(valor, casas=0, sufixo=""):
     return "\u2014" if valor is None else _br_fatura(valor, casas) + sufixo
 
 
+def _cio_base_historico(nome):
+    fonte = FONTES_REMOTAS[nome]
+    marcador = "configurado" if _github_token() else "publico"
+    args = (fonte["repositorio"], fonte["branch"], fonte["arquivo"])
+    formato = fonte["formato"]
+    if nome in {"Nível de Serviços dos OPLs", "Forecast e Realizado", "Recebimento de Usados"}:
+        meta = obter_metadados_fonte(nome, *args, marcador)
+        if not meta.get("SHA"):
+            raise _CioSemDados("Não foi possível identificar a versão da base.")
+        return _cio_carregar_base_live(nome, *args[:2], formato, marcador, meta["SHA"], meta)
+    if nome == "Separação e Faturamento":
+        return _carregar_sf(*args, marcador)
+    if nome == "Pedidos Canal Vermelho":
+        return _carregar_canal_vermelho(*args, marcador)[0]
+    if nome == "Valores dos EAs":
+        return _carregar_resumo_eas(*args, formato, fonte.get("guia", 0), marcador)
+    guia = "Fatura" if nome == "Faturas dos OPLs" else "Ocupação"
+    return carregar_base_github(nome, *args, formato, marcador, guia=guia)
+
+
+def _cio_indicadores_mensais(nome, base, mes, cd, empresa):
+    locais = {}
+    def taxas_local(dados):
+        return {r.cd: float(100 * r.quantidade / r.total) for r in dados.itertuples() if r.total > 0}
+
+    if nome == "Nível de Serviços dos OPLs":
+        _, r = _cio_resumo_opl(base, cd, empresa, mes)
+        if r:
+            locais = dict(zip(r["por_cd"]["cd"], r["por_cd"]["SLA"]))
+        return {k: r.get(v) for k, v in (("Pedidos", "pedidos"), ("SLA D+2 (%)", "d2"),
+                ("SLA D+4 (%)", "d4"), ("Gap D+4 x D+2 (p.p.)", "gap"),
+                ("Impactados D+3/D+4", "impacto"), ("Lead time médio (dias)", "lead"))}, locais
+    if nome == "Forecast e Realizado":
+        _, r = _cio_resumo_farol(base, cd, empresa, mes)
+        return {k: r.get(v) for k, v in (("Realizado", "real"), ("FCST Envio OPL", "opl"),
+                ("Desvio Envio OPL", "desvio"), ("Acuracidade (%)", "acuracidade"))}, locais
+    if nome == "Recebimento de Usados":
+        _, r = _cio_resumo_reversa(base, cd, empresa, mes)
+        linhas = {"Recebimentos": r.get("total")}
+        for i, rotulo in enumerate(("D+0", "D+1", "D+2", "D+3", "D+4", "Acima de D+4")):
+            linhas[f"Recebimentos {rotulo}"] = r["faixas"][i][0] if r else None
+            if i < 5:
+                linhas[f"Acumulado até {rotulo} (%)"] = 100 * r["faixas"][i][1] / r["total"] if r else None
+        return linhas, locais
+    if nome == "Separação e Faturamento":
+        dados = _cio_filtros(base[base["dia"].dt.to_period("M").eq(mes)], cd, empresa, "cd", "empresa")
+        total = dados["total"].sum()
+        faixas = dados[["d0", "d1", "d2"]].sum().cumsum()
+        locais = taxas_local(_sla_d1_por_localidade(base, mes, cd, empresa))
+        return {"Pedidos avaliados": total if total else None, **{
+            f"Até D+{i} (%)": 100 * valor / total if total else None for i, valor in enumerate(faixas)}}, locais
+    if nome == "Pedidos Canal Vermelho":
+        dados = _cio_filtros(base[base["mes"].eq(mes)], cd, empresa, "cd", "empresa")
+        pedidos = dados.groupby("pedido")["vermelho"].max()
+        locais = taxas_local(_canal_vermelho_por_localidade(base, mes, cd, empresa))
+        return {"Pedidos únicos": len(pedidos) if len(pedidos) else None,
+                "Pedidos sinalizados": pedidos.sum() if len(pedidos) else None,
+                "Canal Vermelho (%)": 100 * pedidos.mean() if len(pedidos) else None}, locais
+    if nome == "Valores dos EAs":
+        dados = _cio_filtros(base[base["mes"].eq(mes)], cd, empresa, "cd", "empresa")
+        return {"Saldo de estoque (R$)": dados["valor"].sum(min_count=1)}, locais
+    if nome == "Faturas dos OPLs":
+        r = _calcular_resumo_faturas(base, cd, empresa, mes)
+        return {k: r.get(v) for k, v in (("Total faturado (R$)", "total"), ("Custo CDs (R$)", "cd"),
+                ("Custo EAs (R$)", "ea"), ("Volume", "volume"))}, locais
+    dados, _ = _resumo_ocupacao_cds(base, cd, empresa, mes)
+    capacidade = dados["Capacidade Total"].sum()
+    ocupacao = dados["Ocupação Total"].sum()
+    por_cd = dados.groupby(dados["CD"].map(_chave_eas))[["Ocupação Total", "Capacidade Total"]].sum()
+    locais = (100 * por_cd["Ocupação Total"] / por_cd["Capacidade Total"]).to_dict()
+    return {"Ocupação total": ocupacao if capacidade else None, "Capacidade total": capacidade if capacidade else None,
+            "Taxa de ocupação (%)": 100 * ocupacao / capacidade if capacidade else None}, locais
+
+
+def _cio_exibir_historico(cd, empresa, contexto, nomes_cd):
+    atual = pd.Period(pd.Timestamp.now(tz="America/Sao_Paulo").strftime("%Y-%m"), freq="M")
+    meses = pd.period_range(end=atual, periods=3, freq="M")
+    colunas = [mes.strftime("%m/%Y") for mes in meses]
+    st.markdown('<div class="cio-panel-title">COMPARATIVO • ÚLTIMOS 3 MESES</div>', unsafe_allow_html=True)
+    st.caption(f"Competências: {colunas[0]} a {colunas[-1]} • {contexto}. O mês atual pode estar parcial. ‘—’ indica falta de dados, não zero.")
+    fontes = {
+        "SLA e expedição": ("Nível de Serviços dos OPLs", "Separação e Faturamento", "Pedidos Canal Vermelho"),
+        "Planejamento e recebimento": ("Forecast e Realizado", "Recebimento de Usados"),
+        "Estoque e custos": ("Taxa de Ocupação dos CDs", "Valores dos EAs", "Faturas dos OPLs"),
+    }
+    tabs = st.tabs(list(fontes) + ["Comparativo por CD"])
+    detalhes = {}
+    for tab, grupo in zip(tabs, fontes.values()):
+        with tab:
+            for nome in grupo:
+                st.markdown(f'<div class="cio-panel-title">{html.escape(nome.upper())}</div>', unsafe_allow_html=True)
+                try:
+                    base = _cio_base_historico(nome)
+                    mensais = [_cio_indicadores_mensais(nome, base, mes, cd, empresa) for mes in meses]
+                except (_CioSemDados, DadosEAsIndisponiveis) as exc:
+                    st.info(str(exc))
+                    continue
+                except Exception:
+                    st.info("Não foi possível calcular o histórico desta fonte. Consulte Fontes de dados.")
+                    continue
+                valores = pd.DataFrame([r[0] for r in mensais], index=colunas).T
+                if not valores.notna().any().any():
+                    st.info("Sem dados para os filtros e as três competências selecionadas.")
+                    continue
+                detalhes[nome] = dict(zip(colunas, (r[1] for r in mensais)))
+                tabela = valores.astype(object)
+                for linha in tabela.index:
+                    unidade = "%" if linha.endswith("(%)") else " p.p." if linha.endswith("(p.p.)") else ""
+                    prefixo = "R$ " if linha.endswith("(R$)") else ""
+                    casas = 2 if unidade or prefixo or linha.endswith("(dias)") else 0
+                    tabela.loc[linha] = ["—" if pd.isna(v) else prefixo + _cio_num(v, casas, unidade)
+                                         for v in valores.loc[linha]]
+                st.dataframe(tabela.rename_axis("Indicador").reset_index(), hide_index=True, use_container_width=True)
+    with tabs[-1]:
+        tipos = {"SLA D+2 dos OPLs": "Nível de Serviços dos OPLs", "Separação e Faturamento até D+1": "Separação e Faturamento",
+                 "Canal Vermelho": "Pedidos Canal Vermelho", "Taxa de ocupação": "Taxa de Ocupação dos CDs"}
+        indicador = st.selectbox("Indicador por CD", list(tipos), key="cio_historico_indicador")
+        dados = pd.DataFrame(detalhes.get(tipos[indicador], {}), columns=colunas)
+        if dados.empty:
+            st.info("Sem dados por CD para os filtros e o indicador selecionados.")
+        else:
+            dados = dados.sort_values(list(reversed(colunas)), ascending=False, na_position="last")
+            dados.index = [nomes_cd.get(chave, chave.title()) for chave in dados.index]
+            ordem_cd = dados.index.tolist()
+            longo = (dados.rename_axis("CD Origem").reset_index()
+                     .melt(id_vars="CD Origem", var_name="Mês", value_name="Taxa").dropna(subset=["Taxa"]))
+            longo["Percentual"] = longo["Taxa"].map(lambda v: _cio_num(v, 1, "%"))
+            grafico = alt.Chart(longo).mark_bar(cornerRadiusEnd=3).encode(
+                x=alt.X("Taxa:Q", title=indicador + " (%)", axis=alt.Axis(labelExpr="datum.label + '%'")),
+                y=alt.Y("CD Origem:N", sort=ordem_cd, title=None),
+                yOffset=alt.YOffset("Mês:N", sort=colunas),
+                color=alt.Color("Mês:N", sort=colunas,
+                                scale=alt.Scale(domain=colunas, range=["#8aa5ff", "#e4ad55", "#35cda1"])),
+                tooltip=["CD Origem:N", "Mês:N", "Percentual:N"],
+            ).properties(height=max(115, 58 * len(ordem_cd)))
+            st.altair_chart(grafico, use_container_width=True)
+            dados = dados.apply(lambda coluna: coluna.map(lambda v: "—" if pd.isna(v) else _cio_num(v, 1, "%")))
+            st.dataframe(dados.rename_axis("CD Origem").reset_index(), hide_index=True, use_container_width=True)
+    st.caption("As visões demonstrativas do modo mensal não entram neste comparativo.")
+
+
 @st.fragment(run_every=CIO_INTERVALO_ATUALIZACAO)
 def exibir_visao_geral():
     perfis_cd = {
@@ -1322,6 +1477,12 @@ def exibir_visao_geral():
     contexto_cd="Todos os CDs" if cd_selecionado=="Consolidado" else cd_selecionado
     contexto_empresa="Todas as empresas" if empresa_selecionada=="Consolidado" else empresa_selecionada
     contexto=f"{contexto_cd} • {contexto_empresa}"
+    periodo = st.radio("Período da Visão Geral", ("Última competência", "Últimos 3 meses"),
+                       horizontal=True, key="cio_periodo_visao_geral")
+    if periodo == "Últimos 3 meses":
+        nomes_cd = {_chave_eas(nome): nome for nome in perfis_cd if nome != "Consolidado"}
+        _cio_exibir_historico(cd_selecionado, empresa_selecionada, contexto, nomes_cd)
+        return
     erro_sf = ""
     mes_sf, total_pedidos, anterior_sf = None, 0, 0
     sla_d0 = sla_d1 = sla_d2 = meta_sf = None
