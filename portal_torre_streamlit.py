@@ -786,8 +786,18 @@ def _preparar_canal_vermelho(df):
     base["pedido"] = pedidos.mask(pedidos.isin(["", "nan", "None", "<NA>"]))
     flags = dados[flag_col].fillna("").astype(str)
     base["vermelho"] = flags.map({v: _chave_eas(v) for v in flags.unique()}).isin(["sim", "s", "yes", "1", "true"])
+    dia_raw = dados["Data Pedido"] if "Data Pedido" in dados else None
+    if dia_raw is not None:
+        dia_texto = dia_raw.astype("string").str.strip()
+        serial = pd.to_numeric(dia_texto, errors="coerce")
+        eh_serial = serial.between(1, 100000).fillna(False)
+        dia = pd.to_datetime(dia_texto.where(~eh_serial), dayfirst=True, format="mixed", errors="coerce")
+        dia.loc[eh_serial] = pd.to_datetime(serial.loc[eh_serial].astype(float), unit="D", origin="1899-12-30", errors="coerce")
+        base["dia_cv"] = dia.dt.normalize().where(base["vermelho"])
+    else:
+        base["dia_cv"] = pd.NaT
     base = base.dropna(subset=["pedido"])
-    base = base.groupby(["mes", "cd", "empresa", "pedido"], as_index=False, sort=False)["vermelho"].max()
+    base = base.groupby(["mes", "cd", "empresa", "pedido", "dia_cv"], dropna=False, as_index=False, sort=False)["vermelho"].max()
     return base, referencia
 
 
@@ -814,21 +824,72 @@ def _resumir_canal_vermelho(base, referencia, cd, empresa):
     # Na visão consolidada, o mesmo pedido ainda deve contar uma vez por mês.
     unicos = recorte.groupby(["mes", "pedido"], sort=False)["vermelho"].max()
     resumo = unicos.groupby(level="mes").agg(total="size", com="sum")
+    resumo["dias_cv"] = recorte.groupby("mes")["dia_cv"].nunique().reindex(resumo.index, fill_value=0)
     janela = pd.period_range(end=referencia, periods=6, freq="M")
     return resumo.reindex(janela, fill_value=0)
 
 
-def _tabela_grafico_canal_vermelho(resumo):
-    meses = "Janeiro Fevereiro Março Abril Maio Junho Julho Agosto Setembro Outubro Novembro Dezembro".split()
-    linhas = []
-    for periodo, linha in resumo.iterrows():
-        if not linha["total"]:
-            continue
-        com = 100 * linha["com"] / linha["total"]
-        linhas.append({"Mês": meses[periodo.month - 1], "Competência": periodo.strftime("%m/%Y"),
-                       "Pedidos Com Canal Vermelho": com,
-                       "Pedidos Sem Canal Vermelho": 100 - com})
-    return pd.DataFrame(linhas)
+def _exibir_cards_canal_vermelho(resumo, referencia, contexto, erro):
+    titulo = '<div class="sla-summary-head"><span>⚡ CANAL VERMELHO</span>'
+    competencia = referencia.strftime('%m/%Y') if referencia is not None else ''
+    cabecalho = f'{titulo}<small>{html.escape(" • ".join(filter(None, (competencia, contexto))))}</small></div>'
+    if erro or resumo.empty or not resumo.iloc[-1]["total"]:
+        st.markdown(f'<div class="sla-summary">{cabecalho}</div>', unsafe_allow_html=True)
+        st.info(erro or "Sem pedidos no mês de referência para os filtros selecionados.")
+        return
+    linha = resumo.iloc[-1]
+    total, com, dias = (int(linha[c]) for c in ("total", "com", "dias_cv"))
+    sem = total - com
+    media = _br_fatura(com / dias, 0) if dias else ("0" if com == 0 else "—")
+    itens = (
+        ("CANAL VERMELHO (%)", _percentual_sf(100 * com / total), f"{_br_fatura(com, 0)} pedidos no mês", "#ef3340"),
+        ("SEM CANAL VERMELHO (%)", _percentual_sf(100 * sem / total), f"{_br_fatura(sem, 0)} pedidos no mês", "#1dc267"),
+        ("MÉDIA DIÁRIA CANAL VERMELHO", media, f"{_br_fatura(com, 0)} pedidos / {dias} dias com Canal Vermelho" if dias else "Sem dias com Canal Vermelho identificados", "#f5a623"),
+        ("TOTAL DO MÊS DE CANAL VERMELHO", _br_fatura(com, 0), competencia, "#ef3340"),
+    )
+    cards = "".join(
+        f'<div class="sla-mini" style="--fatura-acento:{cor}"><span>{html.escape(nome)}</span>'
+        f'<strong>{html.escape(valor)}</strong><small>{html.escape(detalhe)}</small></div>'
+        for nome, valor, detalhe, cor in itens
+    )
+    st.markdown(f'<div class="sla-summary cio-fatura-summary cio-cv-summary">{cabecalho}'
+                f'<div class="sla-summary-grid">{cards}</div></div>', unsafe_allow_html=True)
+
+
+def _exibir_sla_d2_por_cd(cd, empresa):
+    st.markdown('<div class="cio-panel-title">NÍVEL DE SERVIÇO DOS OPLs • SLA D+2 POR CD ORIGEM</div>', unsafe_allow_html=True)
+    st.caption("Referência fixa do print, sem atualização automática ou recálculo por empresa.")
+    if empresa != "Consolidado":
+        st.info("O print não identifica a empresa. Selecione Consolidado para ver a referência.")
+        return
+    valores = [("Salvador",98.1),("Rio de Janeiro",96.3),("Manaus",92.9),("Palhoça",91.3),
+               ("Campinas",83.7),("Contagem",77.9),("Brasília",69.4),("Jaboatão",69.3),("Barueri",68.5)]
+    dados = pd.DataFrame(valores, columns=["CD Origem", "SLA"])
+    if cd != "Consolidado":
+        dados = dados[dados["CD Origem"].map(_chave_eas).eq(_chave_eas(cd))].copy()
+    if dados.empty:
+        st.info("Sem CD correspondente na referência do print.")
+        return
+    dados["Percentual"] = dados["SLA"].map(lambda v: f"{v:.1f}%".replace(".", ","))
+    base = alt.Chart(dados).encode(
+        x=alt.X("SLA:Q", scale=alt.Scale(domain=[0,100], nice=False), axis=alt.Axis(title=None, values=[0,25,50,75,100], labelExpr="datum.label + '%'", labelColor="#e5dce0", gridColor="#362329")),
+        y=alt.Y("CD Origem:N", sort=alt.SortField(field="SLA", order="descending"), axis=alt.Axis(title=None, labelColor="#f2f4f7", labelLimit=150)),
+        tooltip=["CD Origem:N", alt.Tooltip("Percentual:N", title="SLA D+2")],
+    )
+    barras = base.mark_bar(cornerRadiusEnd=4).encode(color=alt.Color("SLA:Q", title="SLA D+2 (%)", scale=alt.Scale(domain=[0,100], scheme="redyellowgreen"), legend=alt.Legend(labelColor="#e5dce0", titleColor="#e5dce0")))
+    rotulos = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#fff").transform_filter("datum.SLA >= 86").encode(text="Percentual:N")
+    rotulos_claros = base.mark_text(align="right", dx=-7, fontWeight="bold", color="#191217").transform_filter("datum.SLA < 86").encode(text="Percentual:N")
+    grafico = (barras + rotulos + rotulos_claros).properties(height=max(90, 29*len(dados))).configure_view(stroke=None).configure(background="#100c0f")
+    st.altair_chart(grafico, use_container_width=True)
+
+
+def _resumo_variacao_faturas(resumo, erro):
+    valor, detalhe = _itens_cards_faturas(resumo)[5][1:3]
+    if erro:
+        detalhe = erro
+    elif resumo.get("referencia") is not None:
+        detalhe = f"{resumo['referencia'].strftime('%m/%Y')} • {detalhe}"
+    return "Variação mensal das faturas", valor, detalhe, ""
 
 
 def _resumo_executivo_canal_vermelho(resumo, erro):
@@ -1129,7 +1190,6 @@ def exibir_visao_geral():
 
     erro_cv = ""
     resumo_cv = pd.DataFrame()
-    canal_pct = pd.DataFrame()
     referencia_cv = None
     try:
         fonte_cv = FONTES_REMOTAS["Pedidos Canal Vermelho"]
@@ -1138,7 +1198,6 @@ def exibir_visao_geral():
             "configurado" if _github_token() else "publico",
         )
         resumo_cv = _resumir_canal_vermelho(base_cv, referencia_cv, cd_selecionado, empresa_selecionada)
-        canal_pct = _tabela_grafico_canal_vermelho(resumo_cv)
     except Exception:
         erro_cv = "Base de Canal Vermelho indisponível. Consulte Fontes de dados."
     ocupacao, referencia_ocup, erro_ocup = pd.DataFrame(), None, ""
@@ -1146,39 +1205,10 @@ def exibir_visao_geral():
         ocupacao, referencia_ocup = _ler_ocupacao_cds(cd_selecionado, empresa_selecionada)
     except Exception:
         erro_ocup = "Base de ocupação indisponível. Consulte Fontes de dados."
-    p1,p2=st.columns(2,gap="medium")
+    _exibir_cards_canal_vermelho(resumo_cv, referencia_cv, contexto, erro_cv)
+    p1, p2 = st.columns(2, gap="medium")
     with p1:
-        st.markdown('<div class="cio-panel-title">PERCENTUAL MENSAL • CANAL VERMELHO</div><div class="cio-panel-sub">Pedidos com e sem Canal Vermelho</div>',unsafe_allow_html=True)
-        if pd.notna(referencia_cv):
-            st.caption(f"Janela de seis meses até {referencia_cv.strftime('%m/%Y')} • {contexto}. Meses sem pedidos não têm barra.")
-        if canal_pct.empty:
-            st.info(erro_cv or "Sem pedidos no período para o recorte selecionado.")
-        else:
-            ordem_cv = canal_pct["Mês"].tolist()
-            canal_long = canal_pct.melt(["Mês", "Competência"], var_name="Tipo", value_name="Percentual")
-            base_canal=alt.Chart(canal_long).encode(
-                y=alt.Y("Mês:N",sort=ordem_cv,axis=alt.Axis(labelColor="#f2f4f7",title=None)),
-                x=alt.X("Percentual:Q",stack="zero",scale=alt.Scale(domain=[0,100]),axis=alt.Axis(values=[0,20,40,60,80,100],labelExpr="datum.value + '%'",labelColor="#cbd5df",gridColor="#362329",title=None)),
-                color=alt.Color("Tipo:N",scale=alt.Scale(domain=["Pedidos Sem Canal Vermelho","Pedidos Com Canal Vermelho"],range=["#f5a623","#ef3340"]),legend=alt.Legend(labelColor="#fff",title=None,orient="top",columns=1,labelLimit=280)),
-                order=alt.Order("Tipo:N",sort="descending"),tooltip=["Competência","Tipo",alt.Tooltip("Percentual:Q",format=".2f")]
-            )
-            barras=base_canal.mark_bar(cornerRadius=3)
-            sem_rotulos=alt.Chart(canal_pct).transform_calculate(
-                Posicao="datum['Pedidos Sem Canal Vermelho'] / 2",
-                Rotulo="format(datum['Pedidos Sem Canal Vermelho'], '.2f') + '%'"
-            ).mark_text(color="#21130a",fontSize=12,fontWeight="bold").encode(
-                x=alt.X("Posicao:Q",scale=alt.Scale(domain=[0,100])),
-                y=alt.Y("Mês:N",sort=ordem_cv),
-                text="Rotulo:N")
-            com_rotulos=alt.Chart(canal_pct).transform_calculate(
-                Posicao="datum['Pedidos Sem Canal Vermelho'] + datum['Pedidos Com Canal Vermelho'] / 2",
-                Rotulo="format(datum['Pedidos Com Canal Vermelho'], '.2f') + '%'"
-            ).mark_text(color="#ffffff",fontSize=11,fontWeight="bold").encode(
-                x=alt.X("Posicao:Q",scale=alt.Scale(domain=[0,100])),
-                y=alt.Y("Mês:N",sort=ordem_cv),
-                text="Rotulo:N")
-            canal_chart=(barras+sem_rotulos+com_rotulos).properties(height=270,width="container").configure_view(stroke=None).configure(background="#100c0f")
-            st.altair_chart(canal_chart,use_container_width=True)
+        _exibir_sla_d2_por_cd(cd_selecionado, empresa_selecionada)
     with p2:
         st.markdown('<div class="cio-panel-title">OCUPAÇÃO DOS CDs</div><div class="cio-panel-sub">Faixa recomendada: 75% a 90%</div>', unsafe_allow_html=True)
         if pd.notna(referencia_ocup):
@@ -1239,7 +1269,7 @@ def exibir_visao_geral():
 
     st.markdown('<div class="cio-panel-title">RESUMO EXECUTIVO</div><div class="cio-panel-sub">Principais mensagens para decisão no filtro selecionado</div>',unsafe_allow_html=True)
     resumo_cards=[
-        ("Operação",f"SLA operacional em {perfil['sla']:.1f}%","Acima da referência demonstrativa" if perfil["sla"]>=95 else "Abaixo da referência demonstrativa","good" if perfil["sla"]>=95 else "bad"),
+        _resumo_variacao_faturas(resumo_faturas, erro_faturas),
         ("Separação e Faturamento", f"D+1 em {_percentual_sf(sla_d1)}" if sla_d1 is not None else "Sem resultado disponível", detalhe_sf, ("good" if sla_d1 >= meta_sf else "bad") if sla_d1 is not None else ""),
         ("Nível de Serviço OPLs",f"D+2 em {sla_opl_d2:.1f}%",f"Gap para D+4 de {gap_opl:.1f} p.p.","good" if sla_opl_d2>=95 else "bad"),
         _resumo_executivo_canal_vermelho(resumo_cv, erro_cv),
@@ -2542,6 +2572,8 @@ body:has(.cio-title) .cio-kpi-value{font-size:1.62rem}
 div[data-testid="stSegmentedControl"]:has(+ div), [data-testid="stSegmentedControl"]{position:sticky;top:0;z-index:50;background:#fff;padding:7px 9px;border:1px solid #d9dee5;border-radius:10px;box-shadow:0 4px 12px rgba(31,41,55,.08);margin:8px 0 15px}
 [data-testid="stSegmentedControl"] button,[data-testid="stSegmentedControl"] label{min-height:34px!important;font-weight:750!important}
 
+.cio-fatura-summary.cio-cv-summary .sla-mini:last-child{grid-column:1/-1;border-right:0;border-bottom:0}
+.cio-fatura-summary.cio-cv-summary .sla-mini:nth-child(-n+3){border-bottom:1px solid #3d2429}
 /* Faturas: mesmo painel escuro do Forecast, com grade propria. */
 .cio-fatura-summary .sla-summary-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 .cio-fatura-summary .sla-mini{min-width:0;text-align:left;border-right:1px solid #3d2429;border-bottom:1px solid #3d2429}
