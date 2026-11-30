@@ -1085,6 +1085,199 @@ def card_executivo(titulo,valor,detalhe,classe=""):
     st.markdown(f'<div class="overview-kpi {classe}"><div class="overview-kpi-label">{html.escape(str(titulo))}</div><div class="overview-kpi-value">{html.escape(str(valor))}</div><div class="overview-kpi-detail">{html.escape(str(detalhe))}</div></div>',unsafe_allow_html=True)
 
 
+CIO_INTERVALO_ATUALIZACAO = 1800
+
+
+class _CioSemDados(ValueError):
+    pass
+
+
+def _cio_filtros(base, cd, empresa, coluna_cd, coluna_empresa):
+    for coluna, selecao, rotulo in ((coluna_cd, cd, "CD"), (coluna_empresa, empresa, "empresa")):
+        if selecao != "Consolidado":
+            if coluna is None or coluna not in base:
+                raise _CioSemDados(f"Filtro de {rotulo} indisponível nesta base.")
+            base = base[base[coluna].map(_chave_eas).eq(_chave_eas(selecao))]
+    return base
+
+
+def _cio_coluna(base, *nomes, ultima=False):
+    encontradas = []
+    for nome in nomes:
+        chave = _chave_eas(nome)
+        for coluna in base.columns:
+            identificador = _chave_eas(coluna)
+            if (identificador == chave or identificador.startswith(chave + " ")) and coluna not in encontradas:
+                encontradas.append(coluna)
+    return encontradas[-1 if ultima else 0] if encontradas else None
+
+
+def _cio_resumo_opl(base, cd, empresa):
+    # Mesmas colunas, prioridade e denominadores do painel dos OPLs.
+    base = base.dropna(how="all").copy()
+    colunas, usadas = [], set()
+    for coluna in base.columns:
+        nome = str(coluna).strip()
+        unico, i = nome, 2
+        while unico in usadas:
+            unico = f"{nome}__{i}"
+            i += 1
+        colunas.append(unico)
+        usadas.add(unico)
+    base.columns = colunas
+    origem = _cio_coluna(base, "CD Origem")
+    pedido = _cio_coluna(base, "Pedido")
+    companhia = _cio_coluna(base, "Empresa ICG")
+    transporte = _cio_coluna(base, "Transporte")
+    lead_col = _cio_coluna(base, "Dias Realizado Total", ultima=True)
+    entrega = _cio_coluna(base, "Data Entrega")
+    expedicao = _cio_coluna(base, "Data Expedicao")
+    ref = _cio_coluna(base, "Mes Referencia", "Data Expedicao", "Data Entrega", "Data Pedido")
+    if not origem or not ref:
+        raise _CioSemDados("CD Origem ou data de referência não identificados na base dos OPLs.")
+    if lead_col:
+        lead = pd.to_numeric(base[lead_col], errors="coerce")
+    elif entrega and expedicao:
+        lead = (pd.to_datetime(base[entrega], errors="coerce") - pd.to_datetime(base[expedicao], errors="coerce")).dt.days
+    else:
+        raise _CioSemDados("Lead time não identificado na base dos OPLs.")
+    mes = pd.to_datetime(base[ref], errors="coerce").dt.to_period("M")
+    referencia = mes.max()
+    if pd.isna(referencia):
+        raise _CioSemDados("Sem competência válida na base dos OPLs.")
+    recorte = base[mes.eq(referencia)]
+    if transporte:
+        tipo = base[transporte].astype(str).str.strip().str.upper()
+        padrao = tipo.isin({"CORREIOS", "TRANSPORTADORA"})
+        if padrao.any():
+            recorte = recorte[padrao.loc[recorte.index]]
+    recorte = _cio_filtros(recorte, cd, empresa, origem, companhia)
+    lead = lead.loc[recorte.index]
+    validos = lead.ge(0) & lead.lt(float("inf"))
+    lead = lead[validos]
+    if lead.empty:
+        return referencia, {}
+    d2, d4 = lead.le(2).mean() * 100, lead.le(4).mean() * 100
+    volume = recorte.loc[validos, pedido].astype(str).nunique() if pedido else len(lead)
+    return referencia, dict(pedidos=volume, d2=d2, d4=d4, gap=d4-d2,
+                            impacto=lead.between(3, 4).sum(), lead=lead.mean())
+
+
+def _cio_preparar_farol(base):
+    import re
+    meses = {nome: i for i, nome in enumerate("JAN FEV MAR ABR MAI JUN JUL AGO SET OUT NOV DEZ".split(), 1)}
+    partes = []
+    dimensoes = [c for c in ("CD_Ajustado", "Empresa_Ajustado", "Considerar volumetria", "Movimento") if c in base]
+    for i, coluna in enumerate(base.columns):
+        titulo = str(coluna).strip().upper()
+        data = re.search(r"([A-Z]{3})/(\d{2})$", titulo)
+        if not data or data[1] not in meses:
+            continue
+        serie = ("real" if titulo.startswith("REAL ") else
+                 "opl" if titulo.startswith("FCST (ENVIO OPL) ") else
+                 "fcst" if titulo.startswith("FCST ") and not titulo.endswith("(ANT)") else None)
+        if serie:
+            partes.append(base[dimensoes].assign(mes=pd.Period(year=2000 + int(data[2]), month=meses[data[1]], freq="M"),
+                                                serie=serie, valor=pd.to_numeric(base.iloc[:, i], errors="coerce").fillna(0)))
+    if not partes:
+        raise _CioSemDados("Sem colunas mensais válidas na guia Farol.")
+    return pd.concat(partes, ignore_index=True)
+
+
+def _cio_resumo_farol(base, cd, empresa):
+    reais = base.loc[base["serie"].eq("real")].groupby("mes")["valor"].sum()
+    ativos = base["valor"].abs().groupby(base["mes"]).sum()
+    referencia = reais[reais.gt(0)].index.max() if reais.gt(0).any() else ativos[ativos.gt(0)].index.max()
+    if pd.isna(referencia):
+        raise _CioSemDados("Sem competência com movimento na guia Farol.")
+    # Filtros padrão do Farol, aplicados na mesma ordem do aplicativo.
+    recorte = base
+    if "Considerar volumetria" in recorte:
+        valores = recorte["Considerar volumetria"].astype(str).str.strip()
+        if valores.eq("Sim").any():
+            recorte = recorte[valores.eq("Sim")]
+    recorte = _cio_filtros(recorte, cd, empresa, "CD_Ajustado", "Empresa_Ajustado")
+    if "Movimento" in recorte:
+        valores = recorte["Movimento"].astype(str).str.strip()
+        if valores.eq("OUT").any():
+            recorte = recorte[valores.eq("OUT")]
+    totais = recorte[recorte["mes"].eq(referencia)].groupby("serie")["valor"].sum()
+    real, opl = totais.get("real", 0), totais.get("opl", 0)
+    if real <= 0:
+        return referencia, {}
+    desvio = real - opl
+    return referencia, dict(real=real, opl=opl, desvio=desvio,
+                            acuracidade=max(0, 1 - abs(desvio) / abs(opl)) * 100 if opl else None)
+
+
+def _cio_resumo_reversa(base, cd, empresa):
+    campos = {"DATA_BASE", "Tipo_recebimento", "SLA_RECEBIMENTO", "CD_CORRIGIDO", "EMPRESA"}
+    base = base.rename(columns=lambda c: str(c).strip())
+    if not campos.issubset(base.columns):
+        raise _CioSemDados("Colunas obrigatórias não localizadas na guia Recebimento Manual.")
+    mes = pd.to_datetime(base["DATA_BASE"], errors="coerce").dt.to_period("M")
+    referencia = mes.max()
+    if pd.isna(referencia):
+        raise _CioSemDados("Sem competência válida na base de recebimentos.")
+    tipo = base["Tipo_recebimento"].map(_chave_eas)
+    recorte = _cio_filtros(base[mes.eq(referencia) & tipo.eq("reversa massivo")], cd, empresa, "CD_CORRIGIDO", "EMPRESA")
+    if recorte.empty:
+        return referencia, {}
+    sla = pd.to_numeric(recorte["SLA_RECEBIMENTO"], errors="coerce")
+    # O denominador dos cards do app inclui todas as linhas filtradas.
+    total = len(recorte)
+    faixas = [(int(sla.eq(i).sum()), int(sla.le(i).sum())) for i in range(5)]
+    acima = int(sla.gt(4).sum())
+    return referencia, dict(total=total, faixas=faixas + [(acima, acima)])
+
+
+@st.cache_data(max_entries=6, show_spinner=False)
+def _cio_carregar_base_live(nome, repositorio, branch, formato, marcador, sha, _meta):
+    meta = _meta
+    caminho = quote(meta["Arquivo"], safe="/")
+    url_api = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
+    url = meta.get("Download")
+    resposta = requests.get(url, timeout=(5, 90)) if url else None
+    if resposta is None or (resposta.status_code in (401, 403, 404) and marcador == "configurado"):
+        resposta = requests.get(url_api, headers={**_github_headers(), "Accept": "application/vnd.github.raw+json"}, timeout=(5, 90))
+    resposta.raise_for_status()
+    arquivo_memoria = io.BytesIO(resposta.content)
+    if nome == "Forecast e Realizado":
+        df = pd.read_excel(arquivo_memoria, sheet_name="Farol", header=3, engine="openpyxl")
+        return _cio_preparar_farol(df)
+    if nome == "Recebimento de Usados":
+        return pd.read_excel(arquivo_memoria, sheet_name="Recebimento Manual", engine="openpyxl")
+    if formato == "parquet":
+        return pd.read_parquet(arquivo_memoria)
+    return pd.read_excel(arquivo_memoria, engine="openpyxl")
+
+
+def _cio_ler_live(nome, calcular, cd, empresa):
+    fonte = FONTES_REMOTAS[nome]
+    try:
+        marcador = "configurado" if _github_token() else "publico"
+        repo, branch = fonte["repositorio"], fonte["branch"]
+        meta = obter_metadados_fonte(nome, repo, branch, fonte["arquivo"], marcador)
+        if not meta.get("SHA"):
+            raise _CioSemDados("Não foi possível identificar a versão da base.")
+        base = _cio_carregar_base_live(nome, repo, branch, fonte["formato"], marcador, meta["SHA"], meta)
+        mes, dados = calcular(base, cd, empresa)
+        return mes, dados, "" if dados else "Sem dados no recorte."
+    except _CioSemDados as exc:
+        return None, {}, str(exc)
+    except Exception:
+        return None, {}, "Fonte indisponível. Consulte Fontes de dados."
+
+
+def _cio_contexto_live(mes, contexto, mensagem):
+    return html.escape(" \u2022 ".join(filter(None, (mes.strftime("%m/%Y") if mes is not None else "", contexto, mensagem))))
+
+
+def _cio_num(valor, casas=0, sufixo=""):
+    return "\u2014" if valor is None else _br_fatura(valor, casas) + sufixo
+
+
+@st.fragment(run_every=CIO_INTERVALO_ATUALIZACAO)
 def exibir_visao_geral():
     perfis_cd = {
         "Consolidado": {"volume":1280000,"expedicoes":1140000,"custo":12.47,"sla":96.8,"reversa":2.45,"fator":1.00},
@@ -1107,7 +1300,7 @@ def exibir_visao_geral():
     with t1:
         st.markdown('<div class="cio-title">Central de Inteligência Operacional</div><div class="cio-subtitle">Gerência de Armazenagem, Triagem e Reversa</div>',unsafe_allow_html=True)
     with t2:
-        st.markdown('<div class="cio-update">📅 &nbsp; Última atualização:<br><strong>23/11/2026 12:30</strong></div>',unsafe_allow_html=True)
+        st.markdown('<div class="cio-update">🔄 &nbsp; Atualização da Visão Geral:<br><strong>A cada 30 min</strong></div>',unsafe_allow_html=True)
     with t3:
         cd_selecionado=st.selectbox("CD Origem",list(perfis_cd.keys()),key="cd_visao_geral")
     with t4:
@@ -1124,9 +1317,6 @@ def exibir_visao_geral():
     contexto_cd="Todos os CDs" if cd_selecionado=="Consolidado" else cd_selecionado
     contexto_empresa="Todas as empresas" if empresa_selecionada=="Consolidado" else empresa_selecionada
     contexto=f"{contexto_cd} • {contexto_empresa}"
-    # Estes ajustes continuam exclusivos da simulação dos OPLs.
-    ajuste_sla = 0 if cd_selecionado == "Consolidado" else (perfil["sla"] - 96.8) * 0.45
-    ajuste_empresa = (empresas[empresa_selecionada]["score"] - 91.8) * 0.12 if empresa_selecionada != "Consolidado" else 0
     erro_sf = ""
     mes_sf, total_pedidos, anterior_sf = None, 0, 0
     sla_d0 = sla_d1 = sla_d2 = meta_sf = None
@@ -1162,7 +1352,7 @@ def exibir_visao_geral():
         ("💲", "CUSTO LOGÍSTICO", *fatura_total),
         ("💰","RESULTADO DO DRE",f"R$ {perfil['dre']:.2f} MM".replace(".",","),"Resultado operacional","▲ 5,8% vs mês anterior","#18b84b"),
     ]
-    st.markdown(f'<div class="demo-strip">DADOS DA BASE: EAs, FATURAS, SEPARAÇÃO E FATURAMENTO, CANAL VERMELHO E OCUPAÇÃO DOS CDs • DEMAIS INDICADORES DEMONSTRATIVOS • {html.escape(contexto)}</div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="demo-strip">DADOS DA BASE: EAs, FATURAS, SEPARAÇÃO E FATURAMENTO, CANAL VERMELHO, OCUPAÇÃO DOS CDs, CARDS DOS OPLs, FORECAST E REVERSA • DEMAIS VISÕES DEMONSTRATIVAS • {html.escape(contexto)}</div>',unsafe_allow_html=True)
     for col,item in zip(st.columns(4,gap="small"),kpis):
         with col:
             icone,titulo,valor,unidade,variacao,cor=item
@@ -1187,54 +1377,47 @@ def exibir_visao_geral():
     )
     st.markdown(f'<div class="sla-summary"><div class="sla-summary-head"><span>📊 SEPARAÇÃO E FATURAMENTO</span><small>{html.escape(contexto)} {html.escape(referencia_sf)}</small></div><div class="sla-summary-grid">{sla_html}</div></div>', unsafe_allow_html=True)
 
-    # Resumo demonstrativo do indicador Nível de Serviço dos OPLs.
-    pedidos_opl = max(1, round(14262 * perfil["fator"]))
-    sla_opl_d2 = max(0, min(100, 82.5 + ajuste_sla * 0.35 + ajuste_empresa * 0.25))
-    sla_opl_d4 = max(0, min(100, 98.2 + ajuste_sla * 0.12 + ajuste_empresa * 0.10))
-    gap_opl = max(0, sla_opl_d4 - sla_opl_d2)
-    impactados_opl = max(0, round(pedidos_opl * gap_opl / 100))
-    lead_time_opl = max(0.1, 1.62 - ajuste_sla * 0.015 - ajuste_empresa * 0.008)
+    mes_opl, opl, erro_opl = _cio_ler_live("Nível de Serviços dos OPLs", _cio_resumo_opl, cd_selecionado, empresa_selecionada)
+    sla_opl_d2, gap_opl = opl.get("d2"), opl.get("gap")
     opl_items = [
-        ("PEDIDOS", f"{pedidos_opl:,.0f}".replace(",", "."), "Pedidos avaliados no período", "pedidos"),
-        ("SLA D+2", f"{sla_opl_d2:.1f}%".replace(".", ","), "Meta operacional em D+2", "sla2"),
-        ("SLA D+4", f"{sla_opl_d4:.1f}%".replace(".", ","), "Conclusão acumulada até D+4", "sla4"),
-        ("GAP D+4 → D+2", f"{gap_opl:.1f}%".replace(".", ","), "Diferença entre os prazos", "gap"),
-        ("IMPACTADOS D+3/D+4", f"{impactados_opl:,.0f}".replace(",", "."), "Pedidos concluídos após D+2", "impactados"),
-        ("LEAD TIME MÉDIO", f"{lead_time_opl:.2f} dias".replace(".", ","), "Tempo médio de conclusão", "lead"),
+        ("PEDIDOS", _cio_num(opl.get("pedidos")), "Pedidos distintos com lead time válido", "pedidos"),
+        ("SLA D+2", _cio_num(sla_opl_d2, 1, "%"), "Conclusão acumulada até D+2", "sla2"),
+        ("SLA D+4", _cio_num(opl.get("d4"), 1, "%"), "Conclusão acumulada até D+4", "sla4"),
+        ("GAP D+4 → D+2", _cio_num(gap_opl, 1, " p.p."), "Diferença entre os prazos", "gap"),
+        ("IMPACTADOS D+3/D+4", _cio_num(opl.get("impacto")), "Registros concluídos entre D+3 e D+4", "impactados"),
+        ("LEAD TIME MÉDIO", _cio_num(opl.get("lead"), 2, " dias"), "Tempo médio de conclusão", "lead"),
     ]
     opl_html = "".join(
         f'<div class="opl-mini {classe}"><span>{titulo}</span><strong>{valor}</strong><small>{descricao}</small></div>'
         for titulo, valor, descricao, classe in opl_items
     )
-    st.markdown(f'<div class="opl-summary"><div class="opl-summary-head"><span>🚚 NÍVEL DE SERVIÇO DOS OPLs</span><small>{html.escape(contexto)}</small></div><div class="opl-summary-grid">{opl_html}</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="opl-summary"><div class="opl-summary-head"><span>🚚 NÍVEL DE SERVIÇO DOS OPLs</span><small>{_cio_contexto_live(mes_opl, contexto, erro_opl)}</small></div><div class="opl-summary-grid">{opl_html}</div></div>', unsafe_allow_html=True)
 
-    realizado_fcst=max(1,round(33333*perfil["fator"]))
-    envio_fcst=max(1,round(33482*perfil["fator"]))
-    desvio_fcst=realizado_fcst-envio_fcst
-    acuracidade_fcst=(realizado_fcst/envio_fcst*100) if envio_fcst else 0
-    fcst_items=[
-        ("REALIZADO",f"{realizado_fcst:,.0f}".replace(",","."),"Volume realizado no período","realizado"),
-        ("FCST ENVIO OPL",f"{envio_fcst:,.0f}".replace(",","."),"Previsão de envio aos OPLs","previsao"),
-        ("DESVIO FCST ENVIO OPL",f"{desvio_fcst:,.0f}".replace(",","."),"Diferença entre realizado e previsão","desvio"),
-        ("ACURACIDADE FCST ENVIO OPL",f"{acuracidade_fcst:.2f}%".replace(".",","),"Aderência do realizado ao forecast","acuracidade"),
+    mes_fcst, fcst, erro_fcst = _cio_ler_live("Forecast e Realizado", _cio_resumo_farol, cd_selecionado, empresa_selecionada)
+    desvio_fcst, acuracidade_fcst = fcst.get("desvio"), fcst.get("acuracidade")
+    fcst_items = [
+        ("REALIZADO", _cio_num(fcst.get("real")), "Volume realizado no período", "realizado"),
+        ("FCST ENVIO OPL", _cio_num(fcst.get("opl")), "Previsão de envio aos OPLs", "previsao"),
+        ("DESVIO FCST ENVIO OPL", _cio_num(desvio_fcst), "Realizado menos previsão", "desvio"),
+        ("ACURACIDADE FCST ENVIO OPL", _cio_num(acuracidade_fcst, 2, "%"), "Aderência do realizado ao forecast", "acuracidade"),
     ]
     fcst_html="".join(f'<div class="sla-mini {classe}"><span>{titulo}</span><strong>{valor}</strong><small>{descricao}</small></div>' for titulo,valor,descricao,classe in fcst_items)
-    st.markdown(f'<div class="sla-summary fcst-summary"><div class="sla-summary-head"><span>🔢 FORECAST E REALIZADO</span><small>{html.escape(contexto)}</small></div><div class="sla-summary-grid">{fcst_html}</div></div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="sla-summary fcst-summary"><div class="sla-summary-head"><span>🔢 FORECAST E REALIZADO</span><small>{_cio_contexto_live(mes_fcst, contexto, erro_fcst)}</small></div><div class="sla-summary-grid">{fcst_html}</div></div>',unsafe_allow_html=True)
 
-    # Resumo demonstrativo de Recebimento de Materiais - Reversa Massivo.
-    reversa_faixas = [
-        ("SLA D+0", "24,0%", 482, "Acumulado até D+0: 24,0%", "rev0"),
-        ("SLA D+1", "35,6%", 715, "Acumulado até D+1: 59,5%", "rev1"),
-        ("SLA D+2", "24,5%", 492, "Acumulado até D+2: 84,0%", "rev2"),
-        ("SLA D+3", "8,0%", 160, "Acumulado até D+3: 91,9%", "rev3"),
-        ("SLA D+4", "6,5%", 131, "Acumulado até D+4: 98,5%", "rev4"),
-        ("SLA ACIMA DE D+4", "1,5%", 31, "1,5% do total", "rev5"),
-    ]
+    mes_rev, reversa, erro_rev = _cio_ler_live("Recebimento de Usados", _cio_resumo_reversa, cd_selecionado, empresa_selecionada)
+    reversa_faixas = []
+    for i, rotulo in enumerate(("D+0", "D+1", "D+2", "D+3", "D+4", "ACIMA DE D+4")):
+        total_rev = reversa.get("total")
+        qtd, acum = reversa["faixas"][i] if total_rev else (None, None)
+        percentual = _cio_num(100 * qtd / total_rev if total_rev else None, 1, "%")
+        acumulado = _cio_num(100 * acum / total_rev if total_rev else None, 1, "%")
+        detalhe = (f"Acumulado até {rotulo}: {acumulado}" if i < 5 else f"{percentual} do total") if total_rev else "Sem dados no recorte"
+        reversa_faixas.append((f"SLA {rotulo}", percentual, _cio_num(qtd), detalhe, f"rev{i}"))
     reversa_html = "".join(
-        f'<div class="reversa-mini {classe}"><span>{titulo}</span><em>{percentual}</em><strong>{round(quantidade * perfil["fator"]):,.0f}</strong><small>{acumulado}</small></div>'.replace(",", ".")
-        for titulo, percentual, quantidade, acumulado, classe in reversa_faixas
+        f'<div class="reversa-mini {classe}"><span>{titulo}</span><em>{percentual}</em><strong>{quantidade}</strong><small>{detalhe}</small></div>'
+        for titulo, percentual, quantidade, detalhe, classe in reversa_faixas
     )
-    st.markdown(f'<div class="reversa-summary"><div class="reversa-summary-head"><span>♻️ RECEBIMENTO DE MATERIAIS • REVERSA MASSIVO</span><small>{html.escape(contexto)}</small></div><div class="reversa-summary-grid">{reversa_html}</div></div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="reversa-summary"><div class="reversa-summary-head"><span>♻️ RECEBIMENTO DE MATERIAIS • REVERSA MASSIVO</span><small>{_cio_contexto_live(mes_rev, contexto, erro_rev)}</small></div><div class="reversa-summary-grid">{reversa_html}</div></div>', unsafe_allow_html=True)
 
 
     alertas_base=[("🔴","SLA abaixo da meta","SLA inferior à meta operacional","Há 2h"),("🟠","Ocupação crítica","CD acima de 90% de ocupação","Há 3h"),("🟠","Pendências de faturamento","Valores aguardando tratamento","Há 4h"),("🔴","Atraso em pedidos Canal Vermelho","Pedidos críticos em atraso","Há 5h")]
@@ -1317,7 +1500,7 @@ def exibir_visao_geral():
         "SLA D+4":[95.2,96.1,97.0,97.4,97.2,97.8,98.0,97.6,98.3,98.2,98.4,98.6,98.2,98.8],
         "Meta D+2":[95.0]*14,
     }).melt("Período",var_name="Indicador",value_name="SLA")
-    st.markdown('<div class="cio-panel-title">EVOLUÇÃO DO NÍVEL DE SERVIÇO DOS OPLs</div><div class="cio-panel-sub">Acompanhamento diário do SLA D+2 e D+4 com referência da meta D+2</div>',unsafe_allow_html=True)
+    st.markdown('<div class="cio-panel-title">EVOLUÇÃO DO NÍVEL DE SERVIÇO DOS OPLs</div><div class="cio-panel-sub">Série demonstrativa • SLA D+2 e D+4 com referência da meta D+2</div>',unsafe_allow_html=True)
     chart_opl=alt.Chart(opl_evolucao).mark_line(point=True,strokeWidth=2.6).encode(
         x=alt.X("Período:N",sort=datas,axis=alt.Axis(labelColor="#cbd5df",title=None)),
         y=alt.Y("SLA:Q",scale=alt.Scale(domain=[65,100]),axis=alt.Axis(labelColor="#cbd5df",gridColor="#362329",title="Percentual (%)",titleColor="#cbd5df")),
@@ -1331,10 +1514,14 @@ def exibir_visao_geral():
     resumo_cards=[
         _resumo_variacao_faturas(resumo_faturas, erro_faturas),
         ("Separação e Faturamento", f"D+1 em {_percentual_sf(sla_d1)}" if sla_d1 is not None else "Sem resultado disponível", detalhe_sf, ("good" if sla_d1 >= meta_sf else "bad") if sla_d1 is not None else ""),
-        ("Nível de Serviço OPLs",f"D+2 em {sla_opl_d2:.1f}%",f"Gap para D+4 de {gap_opl:.1f} p.p.","good" if sla_opl_d2>=95 else "bad"),
+        ("Nível de Serviço OPLs", f"D+2 em {_cio_num(sla_opl_d2, 1, '%')}" if opl else "Sem resultado disponível",
+         f"Gap para D+4 de {_cio_num(gap_opl, 1, ' p.p.')}" if opl else erro_opl,
+         ("good" if sla_opl_d2 >= 95 else "bad") if opl else ""),
         _resumo_executivo_canal_vermelho(resumo_cv, erro_cv),
         _resumo_executivo_ocupacao(ocupacao, referencia_ocup, erro_ocup),
-        ("Forecast",f"Acuracidade de {acuracidade_fcst:.2f}%",f"Desvio de {desvio_fcst:,.0f}".replace(",","."),"good" if acuracidade_fcst>=98 else "bad"),
+        ("Forecast", f"Acuracidade de {_cio_num(acuracidade_fcst, 2, '%')}" if acuracidade_fcst is not None else "Sem acuracidade disponível",
+         f"Desvio de {_cio_num(desvio_fcst)}" if fcst else erro_fcst,
+         ("good" if acuracidade_fcst >= 98 else "bad") if acuracidade_fcst is not None else ""),
     ]
     cols=st.columns(3,gap="small")
     for i,(titulo,valor,detalhe,classe) in enumerate(resumo_cards):
