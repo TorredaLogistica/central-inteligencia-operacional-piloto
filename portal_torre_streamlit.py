@@ -1114,6 +1114,40 @@ def _cio_coluna(base, *nomes, ultima=False):
     return encontradas[-1 if ultima else 0] if encontradas else None
 
 
+def _cio_diario_opl(recorte, lead, expedicao, entrega, competencia):
+    # Uma unica data-base por serie, sem misturar expedicao com entrega.
+    for coluna in (expedicao, entrega, _coluna_eas(recorte, "Data Pedido")):
+        if coluna is None:
+            continue
+        dia = _cio_data_operacional(recorte.loc[lead.index, coluna]).dt.normalize()
+        usa = dia.dt.to_period("M").eq(competencia)
+        if not usa.any():
+            continue
+        dados = pd.DataFrame({"dia": dia[usa], "D2": lead[usa].le(2), "D4": lead[usa].le(4)})
+        diario = dados.groupby("dia", as_index=False).agg(
+            **{"SLA D+2": ("D2", "mean"), "SLA D+4": ("D4", "mean"), "Registros": ("D2", "size")})
+        diario[["SLA D+2", "SLA D+4"]] *= 100
+        diario["Per\u00edodo"] = diario["dia"].dt.strftime("%d/%m")
+        return diario, str(coluna)
+    return pd.DataFrame(), ""
+
+
+def _cio_data_operacional(serie):
+    if pd.api.types.is_datetime64_any_dtype(serie):
+        return pd.to_datetime(serie, errors="coerce")
+    texto = serie.astype("string").str.strip()
+    numero = pd.to_numeric(texto, errors="coerce")
+    serial = numero.between(20000, 80000).fillna(False)
+    iso = texto.str.match(r"^\d{4}-\d{2}-\d{2}", na=False)
+    data = pd.to_datetime(texto.where(~serial & ~iso), errors="coerce", format="mixed", dayfirst=True)
+    data.loc[iso] = pd.to_datetime(texto[iso], errors="coerce", format="mixed")
+    data.loc[serial] = pd.to_datetime(numero[serial].astype(float), unit="D", origin="1899-12-30", errors="coerce")
+    return data
+
+
+CIO_META_OPL_D2 = 95.0  # Referencia de desempenho ja usada pelo painel, nao um resultado.
+
+
 def _cio_resumo_opl(base, cd, empresa, competencia=None):
     # Mesmas colunas, prioridade e denominadores do painel dos OPLs.
     base = base.dropna(how="all").copy()
@@ -1168,8 +1202,11 @@ def _cio_resumo_opl(base, cd, empresa, competencia=None):
     por_cd = por_cd.groupby("cd", as_index=False).agg(
         nome_cd=("nome_cd", "first"), SLA=("ate_d2", "mean"), Registros=("ate_d2", "size"))
     por_cd["SLA"] *= 100
-    return referencia, dict(pedidos=volume, d2=d2, d4=d4, gap=d4-d2,
-                            impacto=lead.between(3, 4).sum(), lead=lead.mean(), por_cd=por_cd)
+    resumo = dict(pedidos=volume, d2=d2, d4=d4, gap=d4-d2,
+                  impacto=lead.between(3, 4).sum(), lead=lead.mean(), por_cd=por_cd)
+    if competencia is None:
+        resumo["diario"], resumo["data_diario"] = _cio_diario_opl(recorte, lead, expedicao, entrega, referencia)
+    return referencia, resumo
 
 
 def _cio_preparar_farol(base):
@@ -1250,6 +1287,146 @@ def _cio_resumo_reversa(base, cd, empresa, competencia=None):
     return referencia, dict(total=total, faixas=faixas + [(acima, acima)])
 
 
+_DRE_RESULTADO = {"resultado operacional", "resultado do dre", "lucro prejuizo operacional",
+                  "resultado operacional r", "resultado operacional brl"}
+_DRE_COMPETENCIA = ("Competencia", "Mes Ano", "Mes Referencia", "Mes",
+                    "Periodo", "Data Referencia", "Data Base", "Data", "Referencia")
+_DRE_TOTAL = {"consolidado", "total", "total geral", "todos", "todas", "todos os cds", "todas as empresas"}
+
+
+def _cio_dre_mes(valor):
+    import re
+    if pd.isna(valor):
+        return pd.NaT
+    if isinstance(valor, (pd.Timestamp, datetime)):
+        return pd.Timestamp(valor).to_period("M")
+    texto = str(valor).strip().casefold()
+    numerico = re.fullmatch(r"(0?[1-9]|1[0-2])[/.-](\d{4}|\d{2})", texto)
+    if numerico:
+        ano = int(numerico[2])
+        return pd.Period(year=ano + (2000 if ano < 100 else 0), month=int(numerico[1]), freq="M")
+    iso = re.fullmatch(r"(\d{4})[-/](0?[1-9]|1[0-2])", texto)
+    if iso:
+        return pd.Period(year=int(iso[1]), month=int(iso[2]), freq="M")
+    nomes = "janeiro fevereiro marco abril maio junho julho agosto setembro outubro novembro dezembro".split()
+    meses = {chave: i for i, nome in enumerate(nomes, 1) for chave in (nome, nome[:3])}
+    partes = re.fullmatch(r"([a-z]+)(?: de)? (\d{2}|\d{4})", _chave_eas(texto))
+    if partes and partes[1] in meses:
+        ano = int(partes[2])
+        return pd.Period(year=ano + (2000 if ano < 100 else 0), month=meses[partes[1]], freq="M")
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}.*", texto) or re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", texto):
+        data = pd.to_datetime(texto, errors="coerce", dayfirst="/" in texto)
+        return data.to_period("M") if pd.notna(data) else pd.NaT
+    return pd.NaT
+
+
+def _cio_dre_valor(valor):
+    if pd.isna(valor) or isinstance(valor, bool):
+        return float("nan")
+    if isinstance(valor, str):
+        valor = valor.strip().replace("R$", "").replace("\xa0", "").replace(" ", "")
+        if valor.startswith("(") and valor.endswith(")"):
+            valor = "-" + valor[1:-1]
+        if "," in valor:
+            valor = valor.replace(".", "").replace(",", ".")
+    numero = pd.to_numeric(valor, errors="coerce")
+    return numero if pd.notna(numero) and abs(numero) < float("inf") else float("nan")
+
+
+def _cio_preparar_dre(arquivo):
+    candidatos = []
+    with pd.ExcelFile(arquivo, engine="openpyxl") as livro:
+        for guia in livro.sheet_names:
+            dados = livro.parse(guia, header=None)
+            for i in range(min(20, len(dados))):
+                titulos = dados.iloc[i]
+                corpo = dados.iloc[i + 1:].copy()
+                # Mantem os indices das colunas para evitar colisoes em cabecalhos repetidos.
+                mapa = {_chave_eas(v): c for c, v in titulos.items() if pd.notna(v)}
+                def coluna(*nomes):
+                    return next((mapa[_chave_eas(n)] for n in nomes if _chave_eas(n) in mapa), None)
+                dims = {campo: c for campo, c in (("cd", coluna("CD Origem", "CD", "Unidade", "Localidade")),
+                                                  ("empresa", coluna("Empresa ICG", "Empresa", "Empresa Padrao"))) if c is not None}
+                dimensoes = {campo: corpo[c].map(lambda v: _chave_eas(v) if pd.notna(v) else "")
+                             for campo, c in dims.items()}
+                ref = coluna(*_DRE_COMPETENCIA)
+                resultado = next((c for chave, c in mapa.items() if chave in _DRE_RESULTADO), None)
+                if ref is not None and resultado is not None:
+                    quadro = pd.DataFrame({"mes": corpo[ref].map(_cio_dre_mes), "valor": corpo[resultado].map(_cio_dre_valor), **dimensoes})
+                else:
+                    # Formato em matriz: linha rotulada Resultado Operacional e meses nas colunas.
+                    meses = {c: _cio_dre_mes(v) for c, v in titulos.items()}
+                    meses = {c: m for c, m in meses.items() if pd.notna(m)}
+                    if not meses:
+                        continue
+                    rotulos = corpo.loc[:, [c for c in corpo if c not in meses and c not in dims.values()]]
+                    linha = rotulos.apply(lambda serie: serie.map(_chave_eas).isin(_DRE_RESULTADO)).any(axis=1)
+                    if not linha.any():
+                        continue
+                    quadro = pd.concat([pd.DataFrame({"mes": mes, "valor": corpo.loc[linha, c].map(_cio_dre_valor),
+                                        **{d: serie[linha] for d, serie in dimensoes.items()}})
+                                        for c, mes in meses.items()], ignore_index=True)
+                quadro = quadro.dropna(subset=["mes", "valor"]).reset_index(drop=True)
+                if not quadro.empty:
+                    candidatos.append(quadro)
+                    break
+    if not candidatos:
+        raise _CioSemDados("Resultado operacional ou competência não identificados na planilha DRE.")
+    if any(not outro.equals(candidatos[0]) for outro in candidatos[1:]):
+        raise _CioSemDados("Mais de uma guia com resultado operacional. Valide a fonte do DRE.")
+    return candidatos[0]
+
+
+def _cio_resumo_dre(base, cd, empresa):
+    mes = base["mes"].max()
+    recorte = _cio_filtros(base, cd, empresa, "cd", "empresa")
+    livres = [coluna for coluna, selecao in (("cd", cd), ("empresa", empresa))
+              if coluna in recorte and selecao == "Consolidado"]
+
+    def resultado(competencia):
+        dados = recorte[recorte["mes"].eq(competencia)]
+        if livres:
+            total = dados[livres].isin(_DRE_TOTAL)
+            consolidados = dados[total.all(axis=1)]
+            if not consolidados.empty:
+                dados = consolidados
+            else:
+                dados = dados[~total.any(axis=1)]
+                if len(dados) > 1:
+                    if dados[livres].eq("").any().any() or dados.duplicated(livres).any():
+                        raise _CioSemDados("Há resultados sobrepostos no recorte do DRE.")
+                    return dados["valor"].sum()
+        if len(dados) > 1:
+            raise _CioSemDados("Há resultados sobrepostos no recorte do DRE.")
+        return dados["valor"].iloc[0] if not dados.empty else None
+
+    atual = resultado(mes)
+    if atual is None:
+        return mes, {}
+    try:
+        anterior = resultado(mes - 1)
+    except _CioSemDados:
+        anterior = None
+    delta = (atual - anterior) / abs(anterior) * 100 if anterior not in (0, None) else None
+    return mes, {"resultado": atual, "variacao": delta}
+
+
+def _cio_card_dre(cd, empresa):
+    mes, dados, erro = _cio_ler_live("Resultado do DRE", _cio_resumo_dre, cd, empresa)
+    neutro = "#c9bdc0"
+    if not dados:
+        detalhe = f"Sem resultado no recorte • {mes.strftime('%m/%Y')}" if mes is not None else erro
+        return "\u2014", html.escape(detalhe), "Sem comparativo mensal", neutro
+    total, delta = dados["resultado"], dados["variacao"]
+    valor = f"R$ {_br_fatura(total / 1_000_000)} MM" if abs(total) >= 1_000_000 else f"R$ {_br_fatura(total)}"
+    detalhe = f"Resultado operacional • {mes.strftime('%m/%Y')}"
+    if delta is None:
+        return valor, detalhe, "Sem comparativo mensal", neutro
+    seta = "▲ " if delta > 0 else "▼ " if delta < 0 else ""
+    texto = f"{seta}{delta:+.1f}% vs mês anterior".replace(".", ",")
+    return valor, detalhe, texto, "#20c66b" if delta > 0 else "#ff757d" if delta < 0 else neutro
+
+
 @st.cache_data(max_entries=6, show_spinner=False)
 def _cio_carregar_base_live(nome, repositorio, branch, formato, marcador, sha, _meta):
     meta = _meta
@@ -1261,6 +1438,8 @@ def _cio_carregar_base_live(nome, repositorio, branch, formato, marcador, sha, _
         resposta = requests.get(url_api, headers={**_github_headers(), "Accept": "application/vnd.github.raw+json"}, timeout=(5, 90))
     resposta.raise_for_status()
     arquivo_memoria = io.BytesIO(resposta.content)
+    if nome == "Resultado do DRE":
+        return _cio_preparar_dre(arquivo_memoria)
     if nome == "Forecast e Realizado":
         df = pd.read_excel(arquivo_memoria, sheet_name="Farol", header=3, engine="openpyxl")
         return _cio_preparar_farol(df)
@@ -1466,14 +1645,6 @@ def exibir_visao_geral():
     with t4:
         empresa_selecionada=st.selectbox("Empresa",list(empresas.keys()),key="empresa_visao_geral")
 
-    fator_empresa=empresas[empresa_selecionada]["fator"]
-    perfil=perfis_cd[cd_selecionado].copy()
-    perfil["volume"]=round(perfil["volume"]*fator_empresa)
-    perfil["expedicoes"]=round(perfil["expedicoes"]*fator_empresa)
-    perfil["custo"]*=fator_empresa
-    perfil["fator"]*=fator_empresa
-    perfil["dre"]=round(perfil["custo"]*0.085,2)
-    fmt=lambda v: f"{v/1000000:.2f} MM".replace(".",",") if v>=1000000 else f"{v:,.0f}".replace(",",".")
     contexto_cd="Todos os CDs" if cd_selecionado=="Consolidado" else cd_selecionado
     contexto_empresa="Todas as empresas" if empresa_selecionada=="Consolidado" else empresa_selecionada
     contexto=f"{contexto_cd} • {contexto_empresa}"
@@ -1516,13 +1687,14 @@ def exibir_visao_geral():
         ("📈", "VALORES DOS EAs", *estoque_eas),
         ("📊", "SEPARAÇÃO E FATURAMENTO", volume_sf, detalhe_sf, variacao_sf, cor_sf),
         ("💲", "CUSTO LOGÍSTICO", *fatura_total),
-        ("💰","RESULTADO DO DRE",f"R$ {perfil['dre']:.2f} MM".replace(".",","),"Resultado operacional","▲ 5,8% vs mês anterior","#18b84b"),
+        ("💰", "RESULTADO DO DRE", *_cio_card_dre(cd_selecionado, empresa_selecionada)),
     ]
-    st.markdown(f'<div class="demo-strip">DADOS DA BASE: EAs, FATURAS, SEPARAÇÃO E FATURAMENTO, CANAL VERMELHO, OCUPAÇÃO DOS CDs, CARDS DOS OPLs, FORECAST E REVERSA • DEMAIS VISÕES DEMONSTRATIVAS • {html.escape(contexto)}</div>',unsafe_allow_html=True)
+    st.markdown(f'<div class="demo-strip">DADOS DA BASE: EAs, FATURAS, SEPARAÇÃO E FATURAMENTO, CANAL VERMELHO, OCUPAÇÃO DOS CDs, NÍVEL DE SERVIÇO DOS OPLs, FORECAST, REVERSA E DRE • DEMAIS VISÕES DEMONSTRATIVAS • {html.escape(contexto)}</div>',unsafe_allow_html=True)
     for col,item in zip(st.columns(4,gap="small"),kpis):
         with col:
             icone,titulo,valor,unidade,variacao,cor=item
-            st.markdown(f'<div class="cio-kpi"><div class="cio-kpi-head"><span class="cio-kpi-icon">{icone}</span><span class="cio-kpi-title">{titulo}</span></div><div class="cio-kpi-value">{valor}</div><div class="cio-kpi-unit">{unidade}</div><div class="cio-kpi-change" style="color:{cor}">{variacao}</div><div class="cio-spark">⌁╱⌁╱╲╱</div></div>',unsafe_allow_html=True)
+            spark = '<div class="cio-spark">⌁╱⌁╱╲╱</div>' if titulo != "RESULTADO DO DRE" else ""
+            st.markdown(f'<div class="cio-kpi"><div class="cio-kpi-head"><span class="cio-kpi-icon">{icone}</span><span class="cio-kpi-title">{titulo}</span></div><div class="cio-kpi-value">{valor}</div><div class="cio-kpi-unit">{unidade}</div><div class="cio-kpi-change" style="color:{cor}">{variacao}</div>{spark}</div>',unsafe_allow_html=True)
 
     nomes_cd_sf = {_chave_eas(nome): nome for nome in perfis_cd if nome != "Consolidado"}
     nomes_empresa_sf = {_chave_eas(nome): nome for nome in empresas if nome != "Consolidado"}
@@ -1645,7 +1817,6 @@ def exibir_visao_geral():
             st.altair_chart(ocup_chart, use_container_width=True)
 
     # Resumo do indicador Separação e Faturamento no padrão dos dashboards originais.
-    datas=["01/11","02/11","03/11","04/11","05/11","06/11","08/11","09/11","10/11","11/11","12/11","13/11","14/11","15/11"]
     st.markdown(f'<div class="cio-panel-title">EVOLUÇÃO DO SLA • D+0, D+1 E D+2</div><div class="cio-panel-sub">Separação e Faturamento • Data NF • {html.escape(referencia_sf)} • Meta D+1: {_percentual_sf(meta_sf)}</div>', unsafe_allow_html=True)
     if diario_sf.empty:
         st.info(erro_sf or "Sem dados diários para o recorte selecionado.")
@@ -1660,21 +1831,25 @@ def exibir_visao_geral():
         ).properties(height=320).configure_view(stroke=None).configure(background="#100c0f")
         st.altair_chart(chart_evo,use_container_width=True)
 
-    opl_evolucao=pd.DataFrame({
-        "Período":datas,
-        "SLA D+2":[74.2,76.8,79.5,81.0,80.6,82.3,83.1,81.9,84.0,82.5,83.4,84.1,82.8,85.0],
-        "SLA D+4":[95.2,96.1,97.0,97.4,97.2,97.8,98.0,97.6,98.3,98.2,98.4,98.6,98.2,98.8],
-        "Meta D+2":[95.0]*14,
-    }).melt("Período",var_name="Indicador",value_name="SLA")
-    st.markdown('<div class="cio-panel-title">EVOLUÇÃO DO NÍVEL DE SERVIÇO DOS OPLs</div><div class="cio-panel-sub">Série demonstrativa • SLA D+2 e D+4 com referência da meta D+2</div>',unsafe_allow_html=True)
-    chart_opl=alt.Chart(opl_evolucao).mark_line(point=True,strokeWidth=2.6).encode(
-        x=alt.X("Período:N",sort=datas,axis=alt.Axis(labelColor="#cbd5df",title=None)),
-        y=alt.Y("SLA:Q",scale=alt.Scale(domain=[65,100]),axis=alt.Axis(labelColor="#cbd5df",gridColor="#362329",title="Percentual (%)",titleColor="#cbd5df")),
-        color=alt.Color("Indicador:N",scale=alt.Scale(domain=["SLA D+2","SLA D+4","Meta D+2"],range=["#f5a623","#1dc267","#9b9b9b"]),legend=alt.Legend(labelColor="#fff",title=None,orient="right")),
-        strokeDash=alt.StrokeDash("Indicador:N",scale=alt.Scale(domain=["SLA D+2","SLA D+4","Meta D+2"],range=[[1,0],[1,0],[7,5]]),legend=None),
-        tooltip=["Período","Indicador",alt.Tooltip("SLA:Q",format=".1f")]
-    ).properties(height=300).configure_view(stroke=None).configure(background="#100c0f")
-    st.altair_chart(chart_opl,use_container_width=True)
+    diario_opl = opl.get("diario", pd.DataFrame())
+    subtitulo_opl = _cio_contexto_live(mes_opl, contexto, f"SLA por {opl['data_diario']} • Referência D+2: 95%" if not diario_opl.empty else "")
+    st.markdown(f'<div class="cio-panel-title">EVOLUÇÃO DO NÍVEL DE SERVIÇO DOS OPLs</div><div class="cio-panel-sub">{subtitulo_opl}</div>', unsafe_allow_html=True)
+    if diario_opl.empty:
+        st.info(erro_opl or "Sem datas operacionais válidas na competência para o recorte selecionado.")
+    else:
+        opl_evolucao = diario_opl.assign(**{"Meta D+2": CIO_META_OPL_D2}).melt(
+            id_vars=["Período", "Registros"], value_vars=["SLA D+2", "SLA D+4", "Meta D+2"],
+            var_name="Indicador", value_name="SLA")
+        minimo_opl = float(opl_evolucao["SLA"].min())
+        limite_opl = 65 if minimo_opl >= 65 else max(0, int(minimo_opl // 5) * 5 - 5)
+        chart_opl=alt.Chart(opl_evolucao).mark_line(point=True,strokeWidth=2.6).encode(
+            x=alt.X("Período:N",sort=diario_opl["Período"].tolist(),axis=alt.Axis(labelColor="#cbd5df",title=None)),
+            y=alt.Y("SLA:Q",scale=alt.Scale(domain=[limite_opl,100]),axis=alt.Axis(labelColor="#cbd5df",gridColor="#362329",title="Percentual (%)",titleColor="#cbd5df")),
+            color=alt.Color("Indicador:N",scale=alt.Scale(domain=["SLA D+2","SLA D+4","Meta D+2"],range=["#f5a623","#1dc267","#9b9b9b"]),legend=alt.Legend(labelColor="#fff",title=None,orient="right")),
+            strokeDash=alt.StrokeDash("Indicador:N",scale=alt.Scale(domain=["SLA D+2","SLA D+4","Meta D+2"],range=[[1,0],[1,0],[7,5]]),legend=None),
+            tooltip=["Período","Indicador",alt.Tooltip("SLA:Q",format=".1f"), alt.Tooltip("Registros:Q", title="Registros avaliados no dia")]
+        ).properties(height=300).configure_view(stroke=None).configure(background="#100c0f")
+        st.altair_chart(chart_opl,use_container_width=True)
 
     st.markdown('<div class="cio-panel-title">RESUMO EXECUTIVO</div><div class="cio-panel-sub">Principais mensagens para decisão no filtro selecionado</div>',unsafe_allow_html=True)
     resumo_cards=[
@@ -1682,7 +1857,7 @@ def exibir_visao_geral():
         ("Separação e Faturamento", f"D+1 em {_percentual_sf(sla_d1)}" if sla_d1 is not None else "Sem resultado disponível", detalhe_sf, ("good" if sla_d1 >= meta_sf else "bad") if sla_d1 is not None else ""),
         ("Nível de Serviço OPLs", f"D+2 em {_cio_num(sla_opl_d2, 1, '%')}" if opl else "Sem resultado disponível",
          f"Gap para D+4 de {_cio_num(gap_opl, 1, ' p.p.')}" if opl else erro_opl,
-         ("good" if sla_opl_d2 >= 95 else "bad") if opl else ""),
+         ("good" if sla_opl_d2 >= CIO_META_OPL_D2 else "bad") if opl else ""),
         _resumo_executivo_canal_vermelho(resumo_cv, erro_cv),
         _resumo_executivo_ocupacao(ocupacao, referencia_ocup, erro_ocup),
         ("Forecast", f"Acuracidade de {_cio_num(acuracidade_fcst, 2, '%')}" if acuracidade_fcst is not None else "Sem acuracidade disponível",
