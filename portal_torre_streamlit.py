@@ -1136,15 +1136,72 @@ def diagnosticar_base(df):
     }
 
 
+@st.cache_data(ttl=60, max_entries=4, show_spinner=False)
+def _diagnostico_cota_github(chave_credencial, _headers):
+    # Diagnostico sob demanda, separado das consultas aos arquivos.
+    tem_token = "Authorization" in _headers
+    try:
+        resposta = requests.get("https://api.github.com/rate_limit", headers=_headers,
+                                timeout=(4, 10), allow_redirects=False)
+        status = resposta.status_code
+        if status == 401:
+            return {"erro": "O GitHub não aceitou o GITHUB_TOKEN. Confira se ele está válido nos Secrets do Streamlit."}
+        if status in (403, 429):
+            espera = _github_numero(resposta.headers.get("Retry-After"))
+            reset = _github_numero(resposta.headers.get("X-RateLimit-Reset"))
+            ate = max(time.time() + max(60, espera), reset)
+            with _github_estado_atual(_headers)["lock"]:
+                estado = _github_estado_atual(_headers)
+                estado["diagnostico_ate"] = max(ate, estado.get("diagnostico_ate", 0))
+            return {"erro": f"GitHub recusou o diagnóstico (HTTP {status}). Aguarde antes de tentar novamente."}
+        if status != 200:
+            return {"erro": f"O GitHub respondeu com HTTP {status}. A cota não foi confirmada."}
+        core = resposta.json()["resources"]["core"]
+        horario = datetime.fromtimestamp(int(core["reset"]), timezone.utc).astimezone(ZoneInfo("America/Sao_Paulo"))
+        return {"autenticado": tem_token, "limite": int(core["limit"]),
+                "saldo": int(core["remaining"]), "reinicio": horario.strftime("%d/%m/%Y %H:%M:%S")}
+    except (requests.RequestException, KeyError, TypeError, ValueError, OverflowError, OSError):
+        return {"erro": "Não foi possível confirmar a cota com o GitHub. Nenhuma base foi baixada pelo diagnóstico."}
+
+
+def _exibir_diagnostico_cota_github():
+    headers = _github_headers()
+    estado = _github_estado_atual(headers)
+    with estado["lock"]:
+        ate = estado.get("diagnostico_ate", 0)
+        if ate > time.time():
+            horario = datetime.fromtimestamp(ate, timezone.utc).astimezone(ZoneInfo("America/Sao_Paulo"))
+            st.warning(f"Aguarde para repetir o teste. Próxima tentativa a partir de {horario:%H:%M:%S} (Brasília).")
+            return
+        chave = hashlib.sha256(headers.get("Authorization", "").encode()).hexdigest()
+        dados = _diagnostico_cota_github(chave, headers)
+    if "erro" in dados:
+        st.warning(dados["erro"])
+        return
+    st.caption("Consulta autenticada: GITHUB_TOKEN aceito pelo GitHub." if dados["autenticado"] else
+               "Consulta sem autenticação: o portal não encontrou GITHUB_TOKEN nos Secrets.")
+    cota, saldo, reinicio = st.columns(3)
+    cota.metric("Limite primário por hora", dados["limite"])
+    saldo.metric("Consultas restantes", dados["saldo"])
+    reinicio.metric("Renovação da janela (Brasília)", dados["reinicio"])
+    st.caption("Cota REST principal (core). Este teste não verifica permissões nos repositórios nem mede limites secundários.")
+
+
 def exibir_fontes_dados():
     st.markdown('<div class="overview-title">Fontes de dados do GitHub</div>', unsafe_allow_html=True)
     st.caption("A versão dos arquivos é consultada sob demanda. Use o botão para verificar agora.")
-    c1, c2 = st.columns([1, 3])
+    c1, teste, c2 = st.columns([1, 1, 3])
     with c1:
         if st.button("Atualizar fontes agora", use_container_width=True, key="atualizar_fontes_remotas"):
             _limpar_metadados_fontes()
     with c2:
         st.caption("Para repositórios privados, configure GITHUB_TOKEN nos Secrets do Streamlit com permissão somente de leitura.")
+    with teste:
+        diagnosticar = st.button("Testar limite do GitHub", use_container_width=True, key="testar_cota_api")
+    if diagnosticar:
+        _exibir_diagnostico_cota_github()
+        st.button("Voltar às fontes", key="voltar_diagnostico_cota")
+        return
     registros=[]
     pausas = set()
     token_marcador = "configurado" if _github_token() else "publico"
