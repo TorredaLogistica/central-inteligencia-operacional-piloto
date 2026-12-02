@@ -9,6 +9,7 @@ import secrets
 import sqlite3
 import time
 from threading import RLock
+from contextvars import ContextVar
 from urllib.parse import quote, urlparse
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -443,6 +444,17 @@ def _limpar_metadados_fontes():
             item["expira"] = min(item["expira"], item["consultado"] + 60)
 
 
+_CIO_AVISO_GITHUB = ContextVar("cio_aviso_github", default=None)
+
+
+def _cio_registrar_limite_github(nome, ate, sem_dados=False):
+    aviso = _CIO_AVISO_GITHUB.get()
+    if aviso is not None:
+        aviso["ate"] = max(aviso["ate"], ate)
+        if nome and sem_dados:
+            aviso["sem_dados"].add(nome)
+
+
 def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador=""):
     headers = _github_headers()
     estado = _github_estado_atual(headers)
@@ -455,9 +467,10 @@ def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador="")
         try:
             meta, etag = _consultar_metadados_fonte(nome, repositorio, branch, arquivo, headers, item)
         except _GitHubLimite as exc:
+            _cio_registrar_limite_github(nome, exc.ate, sem_dados=item is None)
             if item is None:
                 raise
-            return {**item["meta"], "Status": _GITHUB_STATUS_CACHE, "Pausa": str(exc)}
+            return {**item["meta"], "Status": _GITHUB_STATUS_CACHE, "Pausa": str(exc), "PausaAte": exc.ate}
         agora = time.time()
         estado["fontes"][chave] = {"meta": meta, "etag": etag, "expira": agora + intervalo,
                                    "consultado": agora}
@@ -499,12 +512,17 @@ def _baixar_fonte_github(meta, repositorio, branch, timeout):
     # Se a verificacao falhou, o cache por SHA pode servir a base carregada.
     # Em cache miss, nao baixa uma versao desconhecida sob um SHA antigo.
     if meta.get("Pausa"):
+        _cio_registrar_limite_github(meta.get("Indicador"), meta["PausaAte"], sem_dados=True)
         raise RuntimeError(meta["Pausa"])
     url = meta.get("Download")
     resposta = requests.get(url, timeout=timeout) if url else None
     if resposta is None or (resposta.status_code in (401, 403, 404) and _github_token()):
         headers = {**_github_headers(), "Accept": "application/vnd.github.raw+json"}
-        resposta = _github_api_get(_github_url_conteudo(repositorio, branch, meta["Arquivo"]), headers, timeout)
+        try:
+            resposta = _github_api_get(_github_url_conteudo(repositorio, branch, meta["Arquivo"]), headers, timeout)
+        except _GitHubLimite as exc:
+            _cio_registrar_limite_github(meta.get("Indicador"), exc.ate, sem_dados=True)
+            raise
     resposta.raise_for_status()
     return resposta.content
 
@@ -1793,7 +1811,29 @@ def _cio_exibir_historico(cd, empresa, contexto, nomes_cd):
     st.caption("As visões demonstrativas do modo mensal não entram neste comparativo.")
 
 
+def _cio_mensagem_limite_github(ate, sem_dados):
+    if ate <= time.time():
+        return ""
+    mensagem = str(_GitHubLimite(ate))
+    if sem_dados:
+        fontes = "; ".join(sorted(sem_dados, key=str.casefold))
+        return f"**{mensagem}**\n\nSem dados nesta consulta: {fontes}."
+    return f"**{mensagem}**\n\nA verificação de algumas fontes foi adiada. Os dados já carregados podem continuar visíveis."
+
+
 def exibir_visao_geral():
+    aviso = {"ate": 0, "sem_dados": set(), "espaco": None}
+    token = _CIO_AVISO_GITHUB.set(aviso)
+    try:
+        _exibir_conteudo_visao_geral(aviso)
+    finally:
+        _CIO_AVISO_GITHUB.reset(token)
+    mensagem = _cio_mensagem_limite_github(aviso["ate"], aviso["sem_dados"])
+    if mensagem and aviso["espaco"] is not None:
+        aviso["espaco"].warning(mensagem)
+
+
+def _exibir_conteudo_visao_geral(aviso):
     perfis_cd = {
         "Consolidado": {"volume":1280000,"expedicoes":1140000,"custo":12.47,"sla":96.8,"reversa":2.45,"fator":1.00},
         "Campinas": {"volume":238450,"expedicoes":219700,"custo":2.18,"sla":98.2,"reversa":1.88,"fator":0.19},
@@ -1818,6 +1858,7 @@ def exibir_visao_geral():
         cd_selecionado=st.selectbox("CD Origem",list(perfis_cd.keys()),key="cd_visao_geral")
     with t4:
         empresa_selecionada=st.selectbox("Empresa",list(empresas.keys()),key="empresa_visao_geral")
+    aviso["espaco"] = st.empty()
 
     contexto_cd="Todos os CDs" if cd_selecionado=="Consolidado" else cd_selecionado
     contexto_empresa="Todas as empresas" if empresa_selecionada=="Consolidado" else empresa_selecionada
