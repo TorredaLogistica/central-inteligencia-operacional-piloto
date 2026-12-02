@@ -1834,11 +1834,16 @@ def exibir_visao_geral():
         titulo = html.escape(titulo.removeprefix("**").removesuffix("**"))
         detalhe = html.escape(detalhe)
         aviso["espaco"].markdown(
-            '<div role="status" style="background:#111111;color:#ffffff !important;'
+            '<style>'
+            'body:has(.cio-title) [data-testid="stMarkdownContainer"] #cio-aviso-github,'
+            'body:has(.cio-title) [data-testid="stMarkdownContainer"] #cio-aviso-github *'
+            '{color:#ffffff!important;-webkit-text-fill-color:#ffffff!important;}'
+            '</style>'
+            '<div id="cio-aviso-github" role="status" style="background:#111111;'
             'border:1px solid #554122;border-left:4px solid #f4b740;border-radius:10px;'
             'padding:14px 18px;line-height:1.55;overflow-wrap:anywhere;">'
-            f'<div style="font-weight:700;color:#ffffff !important;">{titulo}</div>'
-            f'<div style="margin-top:5px;color:#ffffff !important;">{detalhe}</div></div>',
+            f'<div style="font-weight:700;">{titulo}</div>'
+            f'<div style="margin-top:5px;">{detalhe}</div></div>',
             unsafe_allow_html=True,
         )
 
