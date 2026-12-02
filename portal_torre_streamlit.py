@@ -1830,7 +1830,17 @@ def exibir_visao_geral():
         _CIO_AVISO_GITHUB.reset(token)
     mensagem = _cio_mensagem_limite_github(aviso["ate"], aviso["sem_dados"])
     if mensagem and aviso["espaco"] is not None:
-        aviso["espaco"].warning(mensagem)
+        titulo, _, detalhe = mensagem.partition("\n\n")
+        titulo = html.escape(titulo.removeprefix("**").removesuffix("**"))
+        detalhe = html.escape(detalhe)
+        aviso["espaco"].markdown(
+            '<div role="status" style="background:#111111;color:#ffffff !important;'
+            'border:1px solid #554122;border-left:4px solid #f4b740;border-radius:10px;'
+            'padding:14px 18px;line-height:1.55;overflow-wrap:anywhere;">'
+            f'<div style="font-weight:700;color:#ffffff !important;">{titulo}</div>'
+            f'<div style="margin-top:5px;color:#ffffff !important;">{detalhe}</div></div>',
+            unsafe_allow_html=True,
+        )
 
 
 def _exibir_conteudo_visao_geral(aviso):
