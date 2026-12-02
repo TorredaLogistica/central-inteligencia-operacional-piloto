@@ -31,7 +31,7 @@ FUSO_BRASILIA = ZoneInfo("America/Sao_Paulo")
 INDICADORES = {
     "Armazenagem": [
         {"titulo": "Chatbot Torre Logística", "url": "https://chatbot-logistica-e4cpfbcta3qyqchopsdjeg.streamlit.app/", "icone": "🤖", "periodicidade": "Em Construção", "ultima_atualizacao": "-"},
-        {"titulo": "Separação e Faturamento", "url": "https://dashboard-slaseparacaofaturamento-mdnfzinkaebwzysne83ewp.streamlit.app/", "icone": "📊", "periodicidade": "Esporádica", "ultima_atualizacao": "30/11/2026"},
+        {"titulo": "Separação e Faturamento", "url": "https://dashboard-slaseparacaofaturamento-mdnfzinkaebwzysne83ewp.streamlit.app/", "icone": "📊", "periodicidade": "Esporádica", "ultima_atualizacao": "15/11/2026"},
         {"titulo": "Pedidos para LPs", "url": "https://pedidoslpsaas-y44bkbmcg4kon8fogbro34.streamlit.app/", "icone": "📦", "periodicidade": "Mensal", "ultima_atualizacao": "Outubro/2026"},
         {"titulo": "Resultado do DRE", "url": "https://resultadodre-lk6rh4ahefeuwfhwrg2ioc.streamlit.app/", "icone": "💰", "periodicidade": "Mensal", "ultima_atualizacao": "Outubro/2026"},
         {"titulo": "Valores dos EAs", "url": "https://valorestoques-eas-73bxfsks3rnoxjo44fuqm7.streamlit.app/", "icone": "📈", "periodicidade": "Mensal", "ultima_atualizacao": "Novembro/2026"},
@@ -376,11 +376,33 @@ def _github_headers():
     return headers
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
 def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador=""):
+    # Cache breve apenas da consulta leve; nao dispara rerun nem download por tempo.
+    consultar = _metadados_com_token if token_marcador == "configurado" else _metadados_sem_token
+    return consultar(nome, repositorio, branch, arquivo)
+
+
+@st.cache_data(ttl=120, max_entries=64, show_spinner=False)
+def _metadados_com_token(nome, repositorio, branch, arquivo):
+    return _consultar_metadados_fonte(nome, repositorio, branch, arquivo)
+
+
+@st.cache_data(ttl=900, max_entries=64, show_spinner=False)
+def _metadados_sem_token(nome, repositorio, branch, arquivo):
+    return _consultar_metadados_fonte(nome, repositorio, branch, arquivo)
+
+
+def _limpar_metadados_fontes():
+    _metadados_com_token.clear()
+    _metadados_sem_token.clear()
+
+
+def _consultar_metadados_fonte(nome, repositorio, branch, arquivo):
     caminho = quote(arquivo, safe="/")
     url = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
     resposta = requests.get(url, headers=_github_headers(), timeout=25)
+    if resposta.status_code == 404 and nome == "Pedidos Canal Vermelho" and not arquivo.startswith("data/"):
+        return _consultar_metadados_fonte(nome, repositorio, branch, f"data/{arquivo}")
     if resposta.status_code == 404:
         raise FileNotFoundError(f"Arquivo não localizado em {repositorio}: {arquivo}")
     resposta.raise_for_status()
@@ -397,10 +419,22 @@ def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador="")
     }
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
+def _sha_fonte(meta):
+    sha = meta.get("SHA")
+    if not sha:
+        raise ValueError("Não foi possível identificar a versão da base.")
+    return sha
+
+
 def carregar_base_github(nome, repositorio, branch, arquivo, formato, token_marcador="", guia=0):
     meta = obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador)
-    download_url = meta.get("Download")
+    return _carregar_base_github_versao(nome, repositorio, branch, arquivo, formato,
+                                       token_marcador, guia, _sha_fonte(meta), meta)
+
+
+@st.cache_data(max_entries=20, show_spinner=False)
+def _carregar_base_github_versao(nome, repositorio, branch, arquivo, formato, token_marcador, guia, sha, _meta):
+    download_url = _meta.get("Download")
     if not download_url:
         raise ValueError("O GitHub não retornou uma URL de download para a base.")
     resposta = requests.get(download_url, headers=_github_headers(), timeout=180)
@@ -467,18 +501,24 @@ def _preparar_eas(df):
     return base.groupby(dimensoes, sort=False, as_index=False)["valor"].sum(min_count=1)
 
 
-@st.cache_data(ttl=1800, show_spinner=False)
 def _carregar_resumo_eas(repositorio, branch, arquivo, formato, guia, token_marcador):
+    meta = obter_metadados_fonte("Valores dos EAs", repositorio, branch, arquivo, token_marcador)
+    return _carregar_resumo_eas_versao(repositorio, branch, arquivo, formato, guia,
+                                       token_marcador, _sha_fonte(meta), meta)
+
+
+@st.cache_data(max_entries=4, show_spinner=False)
+def _carregar_resumo_eas_versao(repositorio, branch, arquivo, formato, guia, token_marcador, sha, _meta):
     if formato == "xlsx":
-        meta = obter_metadados_fonte("Valores dos EAs", repositorio, branch, arquivo, token_marcador)
-        url = meta.get("Download")
+        url = _meta.get("Download")
         if not url:
             raise DadosEAsIndisponiveis("Arquivo de estoque sem URL de download")
         resposta = requests.get(url, headers=_github_headers(), timeout=(5, 25))
         resposta.raise_for_status()
         df = pd.read_excel(io.BytesIO(resposta.content), sheet_name=guia, engine="openpyxl")
     else:
-        df = carregar_base_github("Valores dos EAs", repositorio, branch, arquivo, formato, token_marcador)
+        df = _carregar_base_github_versao("Valores dos EAs", repositorio, branch, arquivo,
+                                        formato, token_marcador, guia, sha, _meta)
     return _preparar_eas(df)
 
 
@@ -692,11 +732,15 @@ def _preparar_sf(df):
     return grupos.groupby(['dia', 'cd', 'empresa'], as_index=False, sort=False)[['total', 'pedidos', 'd0', 'd1', 'd2']].sum()
 
 
-@st.cache_data(ttl=1800, max_entries=2, show_spinner=False)
 def _carregar_sf(repositorio, branch, arquivo, marcador):
-    # Usa o Parquet do dashboard e guarda em cache apenas o resumo diário.
     meta = obter_metadados_fonte('Separação e Faturamento', repositorio, branch, arquivo, marcador)
-    url = meta.get('Download')
+    return _carregar_sf_versao(repositorio, branch, arquivo, marcador, _sha_fonte(meta), meta)
+
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def _carregar_sf_versao(repositorio, branch, arquivo, marcador, sha, _meta):
+    # Usa o Parquet do dashboard e guarda em cache apenas o resumo diário.
+    url = _meta.get('Download')
     if not url:
         raise ValueError('Arquivo sem URL de download')
     resposta = requests.get(url, headers=_github_headers(), timeout=(5, 30))
@@ -803,20 +847,21 @@ def _preparar_canal_vermelho(df):
     return base, referencia
 
 
-@st.cache_data(ttl=1800, max_entries=2, show_spinner=False)
 def _carregar_canal_vermelho(repositorio, branch, arquivo, marcador):
-    nome = "Pedidos Canal Vermelho"
-    try:
-        meta = obter_metadados_fonte(nome, repositorio, branch, arquivo, marcador)
-    except FileNotFoundError:
-        meta = obter_metadados_fonte(nome, repositorio, branch, f"data/{arquivo}", marcador)
-    url = meta.get("Download")
+    meta = obter_metadados_fonte("Pedidos Canal Vermelho", repositorio, branch, arquivo, marcador)
+    return _carregar_canal_vermelho_versao(repositorio, branch, meta["Arquivo"],
+                                           marcador, _sha_fonte(meta), meta)
+
+
+@st.cache_data(max_entries=2, show_spinner=False)
+def _carregar_canal_vermelho_versao(repositorio, branch, arquivo, marcador, sha, _meta):
+    url = _meta.get("Download")
     if not url:
         raise ValueError("Arquivo de Canal Vermelho sem URL de download")
     resposta = requests.get(url, timeout=(5, 30))
     if resposta.status_code in (401, 403, 404) and marcador == "configurado":
         # Usa o caminho resolvido pelos metadados (raiz ou pasta data).
-        caminho = quote(meta["Arquivo"], safe="/")
+        caminho = quote(arquivo, safe="/")
         api_url = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
         headers = {**_github_headers(), "Accept": "application/vnd.github.raw+json"}
         resposta = requests.get(api_url, headers=headers, timeout=(5, 30))
@@ -1026,11 +1071,11 @@ def diagnosticar_base(df):
 
 def exibir_fontes_dados():
     st.markdown('<div class="overview-title">Fontes de dados do GitHub</div>', unsafe_allow_html=True)
-    st.caption("Monitoramento dos arquivos usados pelos indicadores. Os metadados são atualizados a cada 30 minutos.")
+    st.caption("A versão dos arquivos é consultada sob demanda. Use o botão para verificar agora.")
     c1, c2 = st.columns([1, 3])
     with c1:
         if st.button("Atualizar fontes agora", use_container_width=True, key="atualizar_fontes_remotas"):
-            st.cache_data.clear(); st.rerun()
+            _limpar_metadados_fontes()
     with c2:
         st.caption("Para repositórios privados, configure GITHUB_TOKEN nos Secrets do Streamlit com permissão somente de leitura.")
     registros=[]
@@ -1087,7 +1132,6 @@ def card_executivo(titulo,valor,detalhe,classe=""):
     st.markdown(f'<div class="overview-kpi {classe}"><div class="overview-kpi-label">{html.escape(str(titulo))}</div><div class="overview-kpi-value">{html.escape(str(valor))}</div><div class="overview-kpi-detail">{html.escape(str(detalhe))}</div></div>',unsafe_allow_html=True)
 
 
-CIO_INTERVALO_ATUALIZACAO = 1800
 
 
 class _CioSemDados(ValueError):
@@ -1616,7 +1660,6 @@ def _cio_exibir_historico(cd, empresa, contexto, nomes_cd):
     st.caption("As visões demonstrativas do modo mensal não entram neste comparativo.")
 
 
-@st.fragment(run_every=CIO_INTERVALO_ATUALIZACAO)
 def exibir_visao_geral():
     perfis_cd = {
         "Consolidado": {"volume":1280000,"expedicoes":1140000,"custo":12.47,"sla":96.8,"reversa":2.45,"fator":1.00},
@@ -1639,7 +1682,9 @@ def exibir_visao_geral():
     with t1:
         st.markdown('<div class="cio-title">Central de Inteligência Operacional</div><div class="cio-subtitle">Gerência de Armazenagem, Triagem e Reversa</div>',unsafe_allow_html=True)
     with t2:
-        st.markdown('<div class="cio-update">🔄 &nbsp; Atualização da Visão Geral:<br><strong>A cada 30 min</strong></div>',unsafe_allow_html=True)
+        if st.button("Verificar fontes agora", key="cio_verificar_fontes", use_container_width=True,
+                     help="Consulta a versão no GitHub sem apagar o cache das bases que não mudaram."):
+            _limpar_metadados_fontes()
     with t3:
         cd_selecionado=st.selectbox("CD Origem",list(perfis_cd.keys()),key="cd_visao_geral")
     with t4:
@@ -1758,7 +1803,6 @@ def exibir_visao_geral():
     st.markdown(f'<div class="reversa-summary"><div class="reversa-summary-head"><span>♻️ RECEBIMENTO DE MATERIAIS • REVERSA MASSIVO</span><small>{_cio_contexto_live(mes_rev, contexto, erro_rev)}</small></div><div class="reversa-summary-grid">{reversa_html}</div></div>', unsafe_allow_html=True)
 
 
-    alertas_base=[("🔴","SLA abaixo da meta","SLA inferior à meta operacional","Há 2h"),("🟠","Ocupação crítica","CD acima de 90% de ocupação","Há 3h"),("🟠","Pendências de faturamento","Valores aguardando tratamento","Há 4h"),("🔴","Atraso em pedidos Canal Vermelho","Pedidos críticos em atraso","Há 5h")]
     _exibir_cards_faturas(resumo_faturas, contexto, erro_faturas)
 
     erro_cv = ""
@@ -1869,11 +1913,7 @@ def exibir_visao_geral():
         with cols[i%3]:
             st.markdown(f'<div class="executive-summary {classe}"><span>{titulo}</span><strong>{valor}</strong><small>{detalhe}</small></div>',unsafe_allow_html=True)
 
-    st.markdown(f'<div class="cio-panel-title">ALERTAS E DESVIOS CRÍTICOS <span class="alert-count">{len(alertas_base)}</span></div><div class="cio-panel-sub">Pontos que exigem atuação no filtro atual • {html.escape(contexto)}</div>',unsafe_allow_html=True)
-    alert_cols=st.columns(2,gap="small")
-    for i,(icone,titulo,detalhe,tempo) in enumerate(alertas_base):
-        with alert_cols[i%2]:
-            st.markdown(f'<div class="cio-alert final-alert"><span class="cio-alert-icon">{icone}</span><span><b>{titulo}</b><small>{detalhe}</small></span><em>{tempo}</em></div>',unsafe_allow_html=True)
+
 
 
 def exibir_atualizacoes():
