@@ -1811,13 +1811,9 @@ def exibir_visao_geral():
         "Claro TV":{"fator":0.18,"score":90.1}, "Embratel":{"fator":0.14,"score":92.7},
         "NET":{"fator":0.12,"score":87.9}, "Claro Fixo":{"fator":0.08,"score":89.4},
     }
-    t1,t2,t3,t4=st.columns([3.15,1.05,1.15,1.15])
+    t1, t3, t4 = st.columns([4.2, 1.15, 1.15])
     with t1:
         st.markdown('<div class="cio-title">Central de Inteligência Operacional</div><div class="cio-subtitle">Gerência de Armazenagem, Triagem e Reversa</div>',unsafe_allow_html=True)
-    with t2:
-        if st.button("Verificar fontes agora", key="cio_verificar_fontes", use_container_width=True,
-                     help="Consulta a versão no GitHub sem apagar o cache das bases que não mudaram."):
-            _limpar_metadados_fontes()
     with t3:
         cd_selecionado=st.selectbox("CD Origem",list(perfis_cd.keys()),key="cd_visao_geral")
     with t4:
