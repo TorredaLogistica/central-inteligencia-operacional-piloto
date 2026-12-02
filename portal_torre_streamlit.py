@@ -7,6 +7,8 @@ import html
 import os
 import secrets
 import sqlite3
+import time
+from threading import RLock
 from urllib.parse import quote, urlparse
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -376,47 +378,135 @@ def _github_headers():
     return headers
 
 
-def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador=""):
-    # Cache breve apenas da consulta leve; nao dispara rerun nem download por tempo.
-    consultar = _metadados_com_token if token_marcador == "configurado" else _metadados_sem_token
-    return consultar(nome, repositorio, branch, arquivo)
+class _GitHubLimite(RuntimeError):
+    def __init__(self, ate):
+        self.ate = ate
+        horario = datetime.fromtimestamp(ate, timezone.utc).astimezone(ZoneInfo("America/Sao_Paulo"))
+        super().__init__(f"Limite do GitHub: novas consultas a partir de {horario:%d/%m %H:%M:%S} (Brasília).")
 
 
-@st.cache_data(ttl=120, max_entries=64, show_spinner=False)
-def _metadados_com_token(nome, repositorio, branch, arquivo):
-    return _consultar_metadados_fonte(nome, repositorio, branch, arquivo)
+_GITHUB_STATUS_CACHE = "Em cache: limite temporário do GitHub"
 
 
-@st.cache_data(ttl=900, max_entries=64, show_spinner=False)
-def _metadados_sem_token(nome, repositorio, branch, arquivo):
-    return _consultar_metadados_fonte(nome, repositorio, branch, arquivo)
+@st.cache_resource(max_entries=4, show_spinner=False)
+def _github_estado(chave):
+    return {"lock": RLock(), "pausa": 0.0, "falhas": 0, "fontes": {}}
+
+
+def _github_estado_atual(headers):
+    autenticacao = headers.get("Authorization", "")
+    return _github_estado(hashlib.sha256(autenticacao.encode()).hexdigest())
+
+
+def _github_numero(valor):
+    try:
+        numero = float(valor)
+        return numero if 0 <= numero < float("inf") else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _github_api_get(url, headers, timeout):
+    estado = _github_estado_atual(headers)
+    with estado["lock"]:
+        agora = time.time()
+        if agora < estado["pausa"]:
+            raise _GitHubLimite(estado["pausa"])
+        resposta = requests.get(url, headers=headers, timeout=timeout)
+        agora = time.time()
+        cab = resposta.headers
+        restante_zero = cab.get("X-RateLimit-Remaining") == "0"
+        reset = _github_numero(cab.get("X-RateLimit-Reset")) if restante_zero else 0.0
+        retry = _github_numero(cab.get("Retry-After"))
+        status = resposta.status_code
+        bloqueio = status == 429 or (status == 403 and (
+            restante_zero or retry > 0 or "rate limit" in resposta.text[:4096].casefold()
+            or "abuse detection" in resposta.text[:4096].casefold()))
+        if bloqueio:
+            estado["falhas"] += 1
+            espera = min(900, 60 * 2 ** min(estado["falhas"] - 1, 4))
+            menor_pausa = 1 if reset > agora or retry else espera
+            estado["pausa"] = max(agora + menor_pausa, agora + retry + bool(retry), reset + bool(reset))
+            raise _GitHubLimite(estado["pausa"])
+        if status in (200, 304):
+            estado["falhas"] = 0
+            if reset > agora:
+                estado["pausa"] = reset + 1
+        return resposta
 
 
 def _limpar_metadados_fontes():
-    _metadados_com_token.clear()
-    _metadados_sem_token.clear()
+    # Solicita nova verificacao sem apagar ETags, ultima versao conhecida ou pausa.
+    estado = _github_estado_atual(_github_headers())
+    with estado["lock"]:
+        for item in estado["fontes"].values():
+            item["expira"] = min(item["expira"], item["consultado"] + 60)
 
 
-def _consultar_metadados_fonte(nome, repositorio, branch, arquivo):
-    caminho = quote(arquivo, safe="/")
-    url = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
-    resposta = requests.get(url, headers=_github_headers(), timeout=25)
-    if resposta.status_code == 404 and nome == "Pedidos Canal Vermelho" and not arquivo.startswith("data/"):
-        return _consultar_metadados_fonte(nome, repositorio, branch, f"data/{arquivo}")
-    if resposta.status_code == 404:
-        raise FileNotFoundError(f"Arquivo não localizado em {repositorio}: {arquivo}")
+def obter_metadados_fonte(nome, repositorio, branch, arquivo, token_marcador=""):
+    headers = _github_headers()
+    estado = _github_estado_atual(headers)
+    chave = (nome, repositorio, branch, arquivo)
+    intervalo = 120 if "Authorization" in headers else 1200
+    with estado["lock"]:
+        item = estado["fontes"].get(chave)
+        if item and time.time() < item["expira"]:
+            return dict(item["meta"])
+        try:
+            meta, etag = _consultar_metadados_fonte(nome, repositorio, branch, arquivo, headers, item)
+        except _GitHubLimite as exc:
+            if item is None:
+                raise
+            return {**item["meta"], "Status": _GITHUB_STATUS_CACHE, "Pausa": str(exc)}
+        agora = time.time()
+        estado["fontes"][chave] = {"meta": meta, "etag": etag, "expira": agora + intervalo,
+                                   "consultado": agora}
+        return dict(meta)
+
+
+def _consultar_metadados_fonte(nome, repositorio, branch, arquivo, headers, item):
+    caminho_real = item["meta"]["Arquivo"] if item else arquivo
+    caminhos = [caminho_real]
+    if nome == "Pedidos Canal Vermelho" and not arquivo.startswith("data/"):
+        caminhos.extend(c for c in (arquivo, f"data/{arquivo}") if c != caminho_real)
+    for caminho_real in caminhos:
+        url = _github_url_conteudo(repositorio, branch, caminho_real)
+        cab = dict(headers)
+        if item and item["etag"] and caminho_real == item["meta"]["Arquivo"]:
+            cab["If-None-Match"] = item["etag"]
+        resposta = _github_api_get(url, cab, timeout=(5, 15))
+        if resposta.status_code == 304 and item:
+            return item["meta"], resposta.headers.get("ETag") or item["etag"]
+        if resposta.status_code == 404:
+            continue
+        resposta.raise_for_status()
+        dados = resposta.json()
+        meta = {"Indicador": nome, "Repositório": repositorio, "Arquivo": caminho_real,
+                "Formato": Path(caminho_real).suffix.lower().lstrip("."),
+                "Tamanho (MB)": round(float(dados.get("size", 0)) / 1024 / 1024, 2),
+                "Download": dados.get("download_url"), "SHA": dados.get("sha"),
+                "Status": "Disponível"}
+        _sha_fonte(meta)
+        return meta, resposta.headers.get("ETag")
+    raise FileNotFoundError(f"Arquivo não localizado ou sem permissão em {repositorio}: {arquivo}")
+
+
+def _github_url_conteudo(repositorio, branch, arquivo):
+    return f"https://api.github.com/repos/{repositorio}/contents/{quote(arquivo, safe='/')}?ref={quote(branch, safe='')}"
+
+
+def _baixar_fonte_github(meta, repositorio, branch, timeout):
+    # Se a verificacao falhou, o cache por SHA pode servir a base carregada.
+    # Em cache miss, nao baixa uma versao desconhecida sob um SHA antigo.
+    if meta.get("Pausa"):
+        raise RuntimeError(meta["Pausa"])
+    url = meta.get("Download")
+    resposta = requests.get(url, timeout=timeout) if url else None
+    if resposta is None or (resposta.status_code in (401, 403, 404) and _github_token()):
+        headers = {**_github_headers(), "Accept": "application/vnd.github.raw+json"}
+        resposta = _github_api_get(_github_url_conteudo(repositorio, branch, meta["Arquivo"]), headers, timeout)
     resposta.raise_for_status()
-    dados = resposta.json()
-    return {
-        "Indicador": nome,
-        "Repositório": repositorio,
-        "Arquivo": arquivo,
-        "Formato": Path(arquivo).suffix.lower().lstrip("."),
-        "Tamanho (MB)": round(float(dados.get("size", 0)) / 1024 / 1024, 2),
-        "Download": dados.get("download_url"),
-        "SHA": dados.get("sha"),
-        "Status": "Disponível",
-    }
+    return resposta.content
 
 
 def _sha_fonte(meta):
@@ -434,12 +524,7 @@ def carregar_base_github(nome, repositorio, branch, arquivo, formato, token_marc
 
 @st.cache_data(max_entries=20, show_spinner=False)
 def _carregar_base_github_versao(nome, repositorio, branch, arquivo, formato, token_marcador, guia, sha, _meta):
-    download_url = _meta.get("Download")
-    if not download_url:
-        raise ValueError("O GitHub não retornou uma URL de download para a base.")
-    resposta = requests.get(download_url, headers=_github_headers(), timeout=180)
-    resposta.raise_for_status()
-    conteudo = io.BytesIO(resposta.content)
+    conteudo = io.BytesIO(_baixar_fonte_github(_meta, repositorio, branch, (5, 180)))
     formato = str(formato).lower()
     if formato == "parquet":
         return pd.read_parquet(conteudo)
@@ -510,12 +595,8 @@ def _carregar_resumo_eas(repositorio, branch, arquivo, formato, guia, token_marc
 @st.cache_data(max_entries=4, show_spinner=False)
 def _carregar_resumo_eas_versao(repositorio, branch, arquivo, formato, guia, token_marcador, sha, _meta):
     if formato == "xlsx":
-        url = _meta.get("Download")
-        if not url:
-            raise DadosEAsIndisponiveis("Arquivo de estoque sem URL de download")
-        resposta = requests.get(url, headers=_github_headers(), timeout=(5, 25))
-        resposta.raise_for_status()
-        df = pd.read_excel(io.BytesIO(resposta.content), sheet_name=guia, engine="openpyxl")
+        df = pd.read_excel(io.BytesIO(_baixar_fonte_github(_meta, repositorio, branch, (5, 25))),
+                           sheet_name=guia, engine="openpyxl")
     else:
         df = _carregar_base_github_versao("Valores dos EAs", repositorio, branch, arquivo,
                                         formato, token_marcador, guia, sha, _meta)
@@ -740,12 +821,8 @@ def _carregar_sf(repositorio, branch, arquivo, marcador):
 @st.cache_data(max_entries=2, show_spinner=False)
 def _carregar_sf_versao(repositorio, branch, arquivo, marcador, sha, _meta):
     # Usa o Parquet do dashboard e guarda em cache apenas o resumo diário.
-    url = _meta.get('Download')
-    if not url:
-        raise ValueError('Arquivo sem URL de download')
-    resposta = requests.get(url, headers=_github_headers(), timeout=(5, 30))
-    resposta.raise_for_status()
-    return _preparar_sf(pd.read_parquet(io.BytesIO(resposta.content)))
+    conteudo = _baixar_fonte_github(_meta, repositorio, branch, (5, 30))
+    return _preparar_sf(pd.read_parquet(io.BytesIO(conteudo)))
 
 
 def _resumo_sf(base, cd, empresa):
@@ -855,18 +932,8 @@ def _carregar_canal_vermelho(repositorio, branch, arquivo, marcador):
 
 @st.cache_data(max_entries=2, show_spinner=False)
 def _carregar_canal_vermelho_versao(repositorio, branch, arquivo, marcador, sha, _meta):
-    url = _meta.get("Download")
-    if not url:
-        raise ValueError("Arquivo de Canal Vermelho sem URL de download")
-    resposta = requests.get(url, timeout=(5, 30))
-    if resposta.status_code in (401, 403, 404) and marcador == "configurado":
-        # Usa o caminho resolvido pelos metadados (raiz ou pasta data).
-        caminho = quote(arquivo, safe="/")
-        api_url = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
-        headers = {**_github_headers(), "Accept": "application/vnd.github.raw+json"}
-        resposta = requests.get(api_url, headers=headers, timeout=(5, 30))
-    resposta.raise_for_status()
-    return _preparar_canal_vermelho(pd.read_parquet(io.BytesIO(resposta.content), engine="pyarrow"))
+    conteudo = _baixar_fonte_github(_meta, repositorio, branch, (5, 30))
+    return _preparar_canal_vermelho(pd.read_parquet(io.BytesIO(conteudo), engine="pyarrow"))
 
 
 def _resumir_canal_vermelho(base, referencia, cd, empresa):
@@ -1079,16 +1146,33 @@ def exibir_fontes_dados():
     with c2:
         st.caption("Para repositórios privados, configure GITHUB_TOKEN nos Secrets do Streamlit com permissão somente de leitura.")
     registros=[]
+    pausas = set()
     token_marcador = "configurado" if _github_token() else "publico"
     for nome, fonte in FONTES_REMOTAS.items():
         try:
-            registros.append(obter_metadados_fonte(nome, fonte["repositorio"], fonte["branch"], fonte["arquivo"], token_marcador))
+            registro = obter_metadados_fonte(nome, fonte["repositorio"], fonte["branch"], fonte["arquivo"], token_marcador)
+            if registro.get("Pausa"):
+                pausas.add(registro["Pausa"])
+            registros.append(registro)
+        except _GitHubLimite as exc:
+            pausas.add(str(exc))
+            registros.append({"Indicador": nome, "Repositório": fonte["repositorio"],
+                              "Arquivo": fonte["arquivo"], "Formato": fonte["formato"],
+                              "Tamanho (MB)": None, "Status": "Aguardando liberação do GitHub"})
         except Exception as exc:
             registros.append({"Indicador":nome,"Repositório":fonte["repositorio"],"Arquivo":fonte["arquivo"],"Formato":fonte["formato"],"Tamanho (MB)":None,"Download":None,"SHA":None,"Status":f"Indisponível: {str(exc)[:120]}"})
     df_status=pd.DataFrame(registros)
     disponiveis=int((df_status["Status"]=="Disponível").sum())
+    if pausas:
+        st.warning(next(iter(pausas)) + " Os indicadores podem usar a última base já carregada no cache.")
     k1,k2,k3=st.columns(3)
-    k1.metric("Fontes configuradas",len(df_status)); k2.metric("Disponíveis",disponiveis); k3.metric("Com falha",len(df_status)-disponiveis)
+    k1.metric("Fontes configuradas", len(df_status))
+    k2.metric("Disponíveis", disponiveis)
+    if pausas:
+        pendentes = int(df_status["Status"].isin([_GITHUB_STATUS_CACHE, "Aguardando liberação do GitHub"]).sum())
+        k3.metric("Com falha", len(df_status) - disponiveis - pendentes)
+    else:
+        k3.metric("Com falha", len(df_status) - disponiveis)
     st.dataframe(df_status[["Indicador","Repositório","Arquivo","Formato","Tamanho (MB)","Status"]],use_container_width=True,hide_index=True)
     st.markdown("### Diagnóstico de uma base")
     selecionado=st.selectbox("Indicador",list(FONTES_REMOTAS.keys()),key="fonte_diagnostico")
@@ -1473,15 +1557,7 @@ def _cio_card_dre(cd, empresa):
 
 @st.cache_data(max_entries=6, show_spinner=False)
 def _cio_carregar_base_live(nome, repositorio, branch, formato, marcador, sha, _meta):
-    meta = _meta
-    caminho = quote(meta["Arquivo"], safe="/")
-    url_api = f"https://api.github.com/repos/{repositorio}/contents/{caminho}?ref={quote(branch)}"
-    url = meta.get("Download")
-    resposta = requests.get(url, timeout=(5, 90)) if url else None
-    if resposta is None or (resposta.status_code in (401, 403, 404) and marcador == "configurado"):
-        resposta = requests.get(url_api, headers={**_github_headers(), "Accept": "application/vnd.github.raw+json"}, timeout=(5, 90))
-    resposta.raise_for_status()
-    arquivo_memoria = io.BytesIO(resposta.content)
+    arquivo_memoria = io.BytesIO(_baixar_fonte_github(_meta, repositorio, branch, (5, 90)))
     if nome == "Resultado do DRE":
         return _cio_preparar_dre(arquivo_memoria)
     if nome == "Forecast e Realizado":
