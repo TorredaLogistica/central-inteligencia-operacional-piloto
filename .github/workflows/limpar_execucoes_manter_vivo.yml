@@ -1,0 +1,113 @@
+name: Limpar execuções do Manter Vivo
+
+on:
+  workflow_dispatch:
+    inputs:
+      modo:
+        description: 'Prévia não exclui nada. Excluir exige quantidade e confirmação.'
+        type: choice
+        options: [previa, excluir]
+        default: previa
+        required: true
+      quantidade_esperada:
+        description: 'No modo excluir, informe a quantidade mostrada na prévia.'
+        type: string
+        required: false
+      confirmacao:
+        description: 'No modo excluir, digite EXCLUIR manter_vivo.yml'
+        type: string
+        required: false
+
+permissions:
+  actions: write
+
+concurrency:
+  group: limpeza-execucoes-manter-vivo
+  cancel-in-progress: false
+
+jobs:
+  limpar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Conferir e limpar apenas manter_vivo.yml
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_PROMPT_DISABLED: '1'
+          MODO: ${{ inputs.modo }}
+          QUANTIDADE_ESPERADA: ${{ inputs.quantidade_esperada }}
+          CONFIRMACAO: ${{ inputs.confirmacao }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from pathlib import Path
+
+          repo = os.environ['GITHUB_REPOSITORY']
+          alvo = 'manter_vivo.yml'
+          caminho = '.github/workflows/' + alvo
+          modo = os.environ['MODO']
+          excluidas = 0
+
+          def api(endpoint, *opcoes):
+              return subprocess.run(
+                  ['gh', 'api', '--hostname', 'github.com', *opcoes, endpoint],
+                  check=True, stdout=subprocess.PIPE, text=True, timeout=90,
+              ).stdout
+
+          def resumo(texto):
+              print(texto, flush=True)
+              with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a', encoding='utf-8') as f:
+                  f.write(texto + '\n\n')
+
+          try:
+              if modo not in {'previa', 'excluir'}:
+                  raise ValueError('Modo inválido.')
+              esperado = os.environ.get('QUANTIDADE_ESPERADA', '').strip()
+              if modo == 'excluir' and (
+                  os.environ.get('CONFIRMACAO') != 'EXCLUIR manter_vivo.yml'
+                  or not re.fullmatch(r'[1-9][0-9]{0,2}', esperado)
+              ):
+                  raise ValueError('Informe a confirmação exata e a quantidade da prévia.')
+
+              wf = json.loads(api(f'repos/{repo}/actions/workflows/{alvo}'))
+              if wf.get('path') != caminho or type(wf.get('id')) is not int:
+                  raise ValueError('O workflow retornado não corresponde ao arquivo esperado.')
+              wid = wf['id']
+              paginas = json.loads(api(f'repos/{repo}/actions/workflows/{wid}/runs?per_page=100',
+                                       '--paginate', '--slurp'))
+              candidatos = {}
+              for pagina in paginas:
+                  for run in pagina['workflow_runs']:
+                      if run['workflow_id'] != wid or type(run['id']) is not int:
+                          raise ValueError('A listagem retornou uma execução inesperada.')
+                      if run['status'] == 'completed':
+                          candidatos[run['id']] = run['created_at']
+              lote = sorted(candidatos, key=lambda rid: (candidatos[rid], rid))[:500]
+              resumo(f'### {repo} | `{caminho}`\n'
+                     f'Execuções concluídas encontradas: **{len(candidatos)}**. '
+                     f'Quantidade deste lote: **{len(lote)}** (até 500, das mais antigas para as mais recentes).')
+              if wf.get('state') == 'active':
+                  resumo('O workflow original está ativo. A limpeza não impede novas execuções.')
+              if modo == 'previa':
+                  if lote:
+                      resumo(f'Período do lote: {candidatos[lote[0]]} a {candidatos[lote[-1]]} (UTC).')
+                  resumo('Prévia concluída. Nenhuma execução foi excluída.')
+              else:
+                  if int(esperado) != len(lote):
+                      raise ValueError('A quantidade mudou ou não confere. Faça outra prévia. Nada foi excluído.')
+                  for rid in lote:
+                      if excluidas:
+                          time.sleep(1)
+                      api(f'repos/{repo}/actions/runs/{rid}', '--method', 'DELETE')
+                      excluidas += 1
+                      print(f'[{excluidas}/{len(lote)}] Execução {rid} excluída.', flush=True)
+                  resumo(f'Exclusão concluída: **{excluidas}** execução(ões).')
+          except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+              resumo(f'Limpeza interrompida. Exclusões confirmadas nesta rodada: **{excluidas}**.')
+              raise SystemExit(str(exc))
+          PY
